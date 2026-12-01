@@ -86,7 +86,7 @@ empty; otherwise the page offers to import them.
 
 ```sh
 npm run lint    # ESLint over the app, server, MCP server and tests
-npm test        # build, then server tests and a headless browser test
+npm test        # build, then server, MCP and headless browser tests
 ```
 
 The browser test drives an installed Chrome or Edge through `playwright-core` (no browser

@@ -11,7 +11,7 @@
     "mcp": "node mcp/server.js",
     "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
-    "test": "npm run build && node tests/server.test.mjs && node tests/browser.test.mjs"
+    "test": "npm run build && node tests/server.test.mjs && node tests/mcp.test.mjs && node tests/browser.test.mjs"
   },
   "dependencies": {
     "@formkit/auto-animate": "^0.11.0",
