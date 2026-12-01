@@ -82,7 +82,7 @@ export default function Card({ card }) {
   return (
     <div
       className={
-        `Card flex flex-col hover:cursor-pointer bg-gray-800 hover:text-violet-400 h-auto rounded-md p-2 mb-4 border-t border-t-blue-200 border-opacity-10 shadow-md transition-transform ` +
+        `Card flex flex-col hover:cursor-pointer bg-gray-800 hover:text-violet-400 h-auto rounded-md p-2 mb-4 border-t border-t-blue-200/10 shadow-md transition-transform ` +
         card.color
       }
       // style={{
@@ -100,7 +100,7 @@ export default function Card({ card }) {
           <input
             autoFocus
             type="text"
-            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-semibold focus:outline-none focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
+            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-semibold focus:outline-hidden focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
             value={titleInput}
             onChange={(e) => setTitleInput(e.target.value)}
             onKeyDown={(e) => {
@@ -124,7 +124,7 @@ export default function Card({ card }) {
             {card.title === "---" ? (
               <hr className="w-full h-full border border-gray-500" />
             ) : (
-              <p className="w-[90%] font-semibold break-words">{card.title}</p>
+              <p className="w-[90%] font-semibold wrap-break-word">{card.title}</p>
             )}
           </>
         )}

@@ -95,7 +95,7 @@ export default function CardDetail({ isOpen, close, card }) {
                 </button>
               </div>
 
-              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold break-words text-5xl bg-gradient-to-b from-transparent from-50% to-violet-500/50 to-50%">
+              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold wrap-break-word text-5xl bg-linear-to-b from-transparent from-50% to-violet-500/50 to-50%">
                 {card.title}
               </h1>
 
@@ -169,7 +169,7 @@ export default function CardDetail({ isOpen, close, card }) {
                 </button>
               </div>
 
-              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold text-5xl bg-gradient-to-b from-transparent from-50% to-violet-500/50 to-50%">
+              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold text-5xl bg-linear-to-b from-transparent from-50% to-violet-500/50 to-50%">
                 {card.title}
               </h1>
 
@@ -177,7 +177,7 @@ export default function CardDetail({ isOpen, close, card }) {
 
               <textarea
                 className=" h-full w-full p-2 rounded-md bg-gray-900 border-2 border-gray-700 text-white 
-                focus:outline-none focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900
+                focus:outline-hidden focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900
                 resize-none"
                 onChange={(e) => setMessageInput(e.target.value)}
                 value={messageInput}
