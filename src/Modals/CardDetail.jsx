@@ -101,6 +101,7 @@ export default function CardDetail({ isOpen, close, card }) {
 
               <hr className="w-full mb-5 border-2 border-gray-700" />
 
+              <div className="CardDetail h-full w-full p-3 text-white selection:bg-violet-200 selection:text-violet-900 overflow-y-scroll">
               <ReactMarkdown
                 children={card.message}
                 remarkPlugins={[remarkGfm]}
@@ -121,8 +122,8 @@ export default function CardDetail({ isOpen, close, card }) {
                     );
                   },
                 }}
-                className="CardDetail h-full w-full p-3 text-white selection:bg-violet-200 selection:text-violet-900 overflow-y-scroll"
               />
+              </div>
               <Gallery card={card} />
             </>
           ) : (

@@ -157,6 +157,7 @@ export default function Card({ card }) {
       {parseCheckboxes() ? (
         <>
           <hr className="border border-gray-700 my-2 pointer-events-none" />
+          <div className="h-full w-full p-2 pt-0 text-white pointer-events-none">
           <ReactMarkdown
             children={parseCheckboxes()}
             remarkPlugins={[remarkGfm]}
@@ -181,8 +182,8 @@ export default function Card({ card }) {
                 );
               },
             }}
-            className="h-full w-full p-2 pt-0 text-white pointer-events-none"
           />
+          </div>
         </>
       ) : null}
     </div>
