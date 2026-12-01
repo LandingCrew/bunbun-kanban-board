@@ -2,39 +2,27 @@ import { DownloadSimple, GithubLogo, Export } from "@phosphor-icons/react";
 import React from "react";
 import ReactDom from "react-dom";
 import { useGlobalContext } from "../GlobalContext";
+import { downloadText } from "../boardData";
 
 export default function Settings({ close, isOpen, coords }) {
   const { loadData, containers } = useGlobalContext();
 
   function exportData() {
-    const data = JSON.stringify(containers);
     const date = new Date();
     const fileName = `kanbanData-${date.getDate()}-${
       date.getMonth() + 1
     }-${date.getFullYear()}-at-${date.getHours()}-${date.getMinutes()}.txt`;
-
-    var element = document.createElement("a");
-    element.setAttribute(
-      "href",
-      "data:text/plain;charset=utf-8," + encodeURIComponent(data)
-    );
-    element.setAttribute("download", fileName);
-
-    element.style.display = "none";
-    document.body.appendChild(element);
-
-    element.click();
-
-    document.body.removeChild(element);
+    downloadText(fileName, JSON.stringify(containers));
   }
 
   function importData(e) {
+    const file = e.target.files[0];
+    if (!file) return;
     const fileReader = new FileReader();
-    fileReader.onloadend = () => {
-      const content = fileReader.result;
-      loadData(content);
-    };
-    fileReader.readAsText(e.target.files[0]);
+    fileReader.onloadend = () => loadData(fileReader.result);
+    fileReader.readAsText(file);
+    // Let the same file be picked again later.
+    e.target.value = "";
   }
 
   if (!isOpen) return null;

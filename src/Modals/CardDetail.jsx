@@ -21,6 +21,15 @@ export default function CardDetail({ isOpen, close, card }) {
   const [messageInput, setMessageInput] = useState(card.message);
   const [titleInput, setTitleInput] = useState(card.title);
 
+  // Start from the card as it is now each time the modal opens. The card may have
+  // changed (via MCP or another tab) since this component first mounted.
+  useEffect(() => {
+    if (!isOpen) return;
+    setIsEditable(card.message === "");
+    setMessageInput(card.message);
+    setTitleInput(card.title);
+  }, [isOpen]);
+
   // Follow changes that arrive from the server, unless the user is mid-edit.
   useEffect(() => {
     if (!isEditable) setMessageInput(card.message);

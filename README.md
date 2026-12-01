@@ -73,6 +73,15 @@ npm start       # build, then serve dist/ + API, http://127.0.0.1:4310
 The board lives in `data/board.json` (git-ignored). Set `BUNBUN_DATA` to use another file;
 `PORT` / `HOST` change where `npm start` listens.
 
+The API only answers requests addressed to `localhost`, an IP address, or `HOST`, which
+blocks DNS-rebinding attacks from web pages. To reach it by another name (say
+`mybox.local`), list it in `BUNBUN_ALLOWED_HOSTS` (comma-separated).
+
+Edits not yet confirmed by the server are also kept in the browser's local storage, so
+closing the tab or a server outage doesn't lose them. Boards saved in the browser by the
+original app (before this fork) are imported on first load if the board file is still
+empty; otherwise the page offers to import them.
+
 ### How syncing works
 
 - `GET /api/board` returns `{ version, updatedAt, containers }`.

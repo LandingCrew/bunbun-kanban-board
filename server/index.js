@@ -28,16 +28,37 @@ if (!fs.existsSync(path.join(root, "index.html"))) {
 
 const api = createApi();
 
+function fail(res, status, message) {
+  if (res.headersSent) return res.destroy();
+  res.statusCode = status;
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.end(message);
+}
+
+function serveStatic(req, res) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+  } catch {
+    return fail(res, 400, "Bad request");
+  }
+  let file = path.join(root, pathname);
+  // The separator matters: without it, a sibling such as dist-ssr/ would also match.
+  const inside = file.startsWith(root + path.sep);
+  if (!inside || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    file = path.join(root, "index.html");
+  }
+  res.setHeader("Content-Type", TYPES[path.extname(file)] || "application/octet-stream");
+  fs.createReadStream(file)
+    .on("error", () => fail(res, 500, "Could not read file"))
+    .pipe(res);
+}
+
 http
   .createServer((req, res) => {
-    api(req, res, () => {
-      const pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
-      let file = path.join(root, pathname);
-      if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-        file = path.join(root, "index.html");
-      }
-      res.setHeader("Content-Type", TYPES[path.extname(file)] || "application/octet-stream");
-      fs.createReadStream(file).pipe(res);
+    api(req, res, () => serveStatic(req, res)).catch((err) => {
+      console.error(`[bunbun] ${req.method} ${req.url}:`, err);
+      fail(res, 500, "Internal error");
     });
   })
   .listen(port, host, () => console.log(`[bunbun] http://${host}:${port}`));

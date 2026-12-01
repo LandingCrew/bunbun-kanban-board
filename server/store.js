@@ -52,9 +52,55 @@ function withRetry(fn, attempts = 20) {
   }
 }
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0); // signal 0 only checks that the process exists
+    return true;
+  } catch (err) {
+    return err.code === "EPERM"; // exists, but belongs to another user
+  }
+}
+
+// Reads the lock as { pid, mtimeMs }, or null if it's gone.
+function readLock(file) {
+  try {
+    const { mtimeMs } = fs.statSync(file);
+    return { pid: Number(fs.readFileSync(file, "utf8")), mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+// The holder crashed (its process is gone), or has held the lock far longer than any
+// write takes.
+const isStale = (lock) =>
+  !processAlive(lock.pid) || Date.now() - lock.mtimeMs > STALE_LOCK_MS;
+
+// Removes a stale lock. Renaming first means only one waiter can take it, and if what
+// got renamed turns out to be a newer, live lock, it's put back.
+function breakLock(seen) {
+  const moved = `${LOCK_FILE}.${process.pid}.${Date.now()}.stale`;
+  try {
+    fs.renameSync(LOCK_FILE, moved);
+  } catch {
+    return; // someone else already broke it
+  }
+  const taken = readLock(moved);
+  if (taken && (taken.pid !== seen.pid || taken.mtimeMs !== seen.mtimeMs) && !isStale(taken)) {
+    try {
+      fs.linkSync(moved, LOCK_FILE); // fails if a new lock exists, which is fine
+    } catch {
+      // ignore
+    }
+  }
+  fs.rmSync(moved, { force: true });
+}
+
 function acquireLock() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-  const deadline = Date.now() + 5000;
+  // Longer than STALE_LOCK_MS, so a waiter always outlives a hung holder.
+  const deadline = Date.now() + STALE_LOCK_MS + 2000;
   for (;;) {
     try {
       const fd = fs.openSync(LOCK_FILE, "wx");
@@ -63,13 +109,12 @@ function acquireLock() {
       return;
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
-      try {
-        if (Date.now() - fs.statSync(LOCK_FILE).mtimeMs > STALE_LOCK_MS) {
-          fs.rmSync(LOCK_FILE, { force: true });
-          continue;
-        }
-      } catch {
-        continue; // lock vanished between open and stat
+      const lock = readLock(LOCK_FILE);
+      if (!lock) continue; // released between open and read
+      // A just-created lock may not have its pid written yet; give it a moment.
+      if (isStale(lock) && (lock.pid > 0 || Date.now() - lock.mtimeMs > 1000)) {
+        breakLock(lock);
+        continue;
       }
       if (Date.now() > deadline) throw new Error(`Board is locked: ${LOCK_FILE}`);
       sleepSync(20);
@@ -78,7 +123,9 @@ function acquireLock() {
 }
 
 function releaseLock() {
-  fs.rmSync(LOCK_FILE, { force: true });
+  // Don't remove a lock another process took after judging ours stale.
+  const lock = readLock(LOCK_FILE);
+  if (lock && lock.pid === process.pid) fs.rmSync(LOCK_FILE, { force: true });
 }
 
 function readUnlocked() {

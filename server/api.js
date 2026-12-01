@@ -5,16 +5,55 @@
 //   PUT  /api/board   <- { baseVersion, containers }   (409 + current board if stale)
 //   GET  /api/events  -> server-sent events: { version, origin } on every change
 
+import net from "node:net";
 import { readBoard, replaceBoard, watchBoard, DATA_FILE } from "./store.js";
 
 const MAX_BODY = 100 * 1024 * 1024; // images are stored inline as data URLs
 
+// Hostnames the API answers to, besides localhost and IP addresses. Checking the Host
+// header stops DNS rebinding: a web page whose domain is re-pointed at 127.0.0.1 would
+// otherwise count as same-origin and could read and replace the board.
+const EXTRA_HOSTS = [process.env.HOST, ...(process.env.BUNBUN_ALLOWED_HOSTS || "").split(",")]
+  .map((h) => (h || "").trim().toLowerCase())
+  .filter(Boolean);
+
+function hostnameOf(hostHeader) {
+  try {
+    return new URL(`http://${hostHeader}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedHost(hostHeader) {
+  const name = hostnameOf(hostHeader);
+  if (!name) return false;
+  return (
+    name === "localhost" ||
+    name.endsWith(".localhost") ||
+    net.isIP(name.replace(/^\[|\]$/g, "")) !== 0 || // an IP can't be rebound
+    EXTRA_HOSTS.includes(name)
+  );
+}
+
+// Writes must come from a page served by this same server.
+function isSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // not sent by a browser (curl, scripts)
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 export function createApi() {
   const clients = new Set();
-  let lastBroadcast = 0;
+  let lastBroadcast = null;
 
+  // Versions can go down (file deleted, a backup restored), so compare for any change.
   function broadcast(board, origin = null) {
-    if (board.version <= lastBroadcast) return;
+    if (board.version === lastBroadcast) return;
     lastBroadcast = board.version;
     const msg = `data: ${JSON.stringify({ version: board.version, origin })}\n\n`;
     for (const res of clients) res.write(msg);
@@ -48,8 +87,22 @@ export function createApi() {
   }
 
   return async function api(req, res, next) {
-    const url = new URL(req.url, "http://localhost");
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      return send(res, 400, { error: "Bad request" });
+    }
     if (!url.pathname.startsWith("/api/")) return next();
+
+    if (!isAllowedHost(req.headers.host)) {
+      return send(res, 403, {
+        error: `Host "${req.headers.host}" is not allowed. Add it to BUNBUN_ALLOWED_HOSTS.`,
+      });
+    }
+    if (req.method !== "GET" && !isSameOrigin(req)) {
+      return send(res, 403, { error: "Cross-origin writes are not allowed." });
+    }
 
     try {
       if (url.pathname === "/api/board" && req.method === "GET") {

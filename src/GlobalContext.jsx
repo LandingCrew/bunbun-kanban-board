@@ -1,12 +1,46 @@
 import React, { useState, useContext, useEffect, useRef } from "react";
-import { CardClass } from "./Classes/Classes";
-import { ContainerClass } from "./Classes/Classes";
+import { CardClass, ContainerClass, uuid } from "./Classes/Classes";
 import { DIRECTIONS } from "./Classes/Directions";
 import { COLORS } from "./Classes/Colors";
+import { downloadText, parseContainers } from "./boardData";
 
 // Identifies this tab, so the server's change events for our own saves can be ignored.
-const CLIENT_ID = crypto.randomUUID();
+const CLIENT_ID = uuid();
 const SAVE_DELAY_MS = 300;
+// Browsers refuse keepalive requests with bodies over 64 KB.
+const KEEPALIVE_MAX_BYTES = 60 * 1024;
+
+// Where the board lived before it was saved to a file on the server. Never deleted.
+const LEGACY_KEY = "userData";
+const LEGACY_HANDLED_KEY = "bunbun.legacyImportHandled";
+// A local copy of edits the server hasn't confirmed yet, so closing the tab
+// (or the server being down) doesn't lose them.
+const UNSAVED_KEY = "bunbun.unsaved";
+
+// localStorage can be missing, full, or blocked; none of that should break the board.
+const storage = {
+  get(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // quota exceeded (inline images) or storage blocked
+    }
+  },
+  remove(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // storage blocked
+    }
+  },
+};
 
 export function replaceCharacter(string, index, replacement) {
   return (
@@ -16,6 +50,10 @@ export function replaceCharacter(string, index, replacement) {
   );
 }
 
+// A board nobody has touched yet: the server's default columns, with no cards.
+const isFreshBoard = (board) =>
+  board.version <= 1 && board.containers.every((c) => c.cards.length === 0);
+
 const GlobalContext = React.createContext({});
 export const useGlobalContext = () => useContext(GlobalContext);
 
@@ -24,6 +62,8 @@ export const GlobalContextProvider = ({ children }) => {
   const [containers, setContainers] = useState(null);
   const [online, setOnline] = useState(true);
   const [notice, setNotice] = useState(null);
+  // A question for the user: { message, actions: [{ label, run, keepOpen? }] }.
+  const [prompt, setPrompt] = useState(null);
 
   const containersRef = useRef(null);
   containersRef.current = containers;
@@ -31,6 +71,8 @@ export const GlobalContextProvider = ({ children }) => {
   const syncedJsonRef = useRef(null); // the server's containers at that version, as JSON
   const saveTimerRef = useRef(null);
   const savingRef = useRef(false);
+  const loadedRef = useRef(false); // the first load has finished
+  const missedChangeRef = useRef(false); // a remote change arrived while we couldn't take it
 
   const hasLocalChanges = () =>
     containersRef.current !== null &&
@@ -39,14 +81,105 @@ export const GlobalContextProvider = ({ children }) => {
   function adopt(board) {
     versionRef.current = board.version;
     syncedJsonRef.current = JSON.stringify(board.containers);
+    // Keep the ref current too, so checks before the next render see the new board.
+    containersRef.current = board.containers;
     setContainers(board.containers);
   }
 
   async function fetchBoard() {
     const res = await fetch("/api/board", { cache: "no-store" });
     if (!res.ok) throw new Error(`GET /api/board: ${res.status}`);
-    adopt(await res.json());
+    const board = await res.json();
     setOnline(true);
+    // The user edited, or a save started, while this request was in flight. Don't
+    // overwrite that; the save resolves it (refetching after, or via a 409).
+    if (savingRef.current || (loadedRef.current && hasLocalChanges())) {
+      missedChangeRef.current = true;
+      return;
+    }
+    adopt(board);
+    if (!loadedRef.current) {
+      loadedRef.current = true;
+      if (!recoverUnsavedEdits(board)) offerLegacyImport(board);
+    } else {
+      storage.remove(UNSAVED_KEY);
+    }
+  }
+
+  const refetch = () => fetchBoard().catch(() => setOnline(false));
+
+  // Edits kept locally whose save never reached the server (tab closed, server down).
+  function recoverUnsavedEdits(board) {
+    const raw = storage.get(UNSAVED_KEY);
+    if (!raw) return false;
+    let saved;
+    try {
+      saved = JSON.parse(raw);
+      saved.containers = parseContainers(saved.containers);
+    } catch {
+      storage.remove(UNSAVED_KEY);
+      return false;
+    }
+    if (JSON.stringify(saved.containers) === JSON.stringify(board.containers)) {
+      storage.remove(UNSAVED_KEY);
+      return false;
+    }
+    if (saved.baseVersion === board.version) {
+      // Nothing changed on the server since, so just finish saving them.
+      setContainers(saved.containers);
+      return true;
+    }
+    setPrompt({
+      message:
+        "This browser has edits that never reached the server, and the board has changed since then. Restore your edits over the current board, or discard them?",
+      actions: [
+        { label: "Restore my edits", run: () => setContainers(saved.containers) },
+        { label: "Discard", run: () => storage.remove(UNSAVED_KEY) },
+      ],
+    });
+    return true;
+  }
+
+  // Boards from before the server existed were kept only in localStorage.
+  function offerLegacyImport(board) {
+    if (storage.get(LEGACY_HANDLED_KEY)) return;
+    const raw = storage.get(LEGACY_KEY);
+    if (!raw) return;
+    const handled = () => storage.set(LEGACY_HANDLED_KEY, "1");
+    let legacy;
+    try {
+      legacy = parseContainers(raw);
+    } catch {
+      return handled();
+    }
+    if (JSON.stringify(legacy) === JSON.stringify(board.containers)) return handled();
+    if (isFreshBoard(board)) {
+      // Nothing to lose on the server side: bring the old board over.
+      handled();
+      setContainers(legacy);
+      setNotice("Moved the board saved in this browser into the board file.");
+      return;
+    }
+    setPrompt({
+      message:
+        "This browser still has a board from before bunbun saved boards to a file. Import it? It will replace the current board.",
+      actions: [
+        {
+          label: "Import",
+          run: () => {
+            handled();
+            setContainers(legacy);
+          },
+        },
+        {
+          label: "Download a copy",
+          keepOpen: true,
+          run: () => downloadText("kanbanData-browser-backup.txt", raw),
+        },
+        { label: "Not now", run: () => {} },
+        { label: "Never", run: handled },
+      ],
+    });
   }
 
   function scheduleSave(delay = SAVE_DELAY_MS) {
@@ -54,27 +187,34 @@ export const GlobalContextProvider = ({ children }) => {
     saveTimerRef.current = setTimeout(save, delay);
   }
 
-  async function save() {
+  async function save({ keepalive = false } = {}) {
     if (savingRef.current) return scheduleSave(100);
     if (!hasLocalChanges()) return;
+    clearTimeout(saveTimerRef.current);
     const snapshot = containersRef.current;
     const json = JSON.stringify(snapshot);
+    const body = JSON.stringify({ baseVersion: versionRef.current, containers: snapshot });
     savingRef.current = true;
     try {
       const res = await fetch("/api/board", {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-Client-Id": CLIENT_ID },
-        body: JSON.stringify({ baseVersion: versionRef.current, containers: snapshot }),
+        body,
+        // Lets the request finish after the tab closes (small bodies only).
+        keepalive: keepalive && body.length <= KEEPALIVE_MAX_BYTES,
       });
       if (res.status === 409) {
         // Someone else (another tab, the MCP server) saved first. Take theirs.
+        missedChangeRef.current = false;
         adopt(await res.json());
+        storage.remove(UNSAVED_KEY);
         setNotice("The board changed elsewhere at the same moment, so your last edit was replaced by the latest version.");
       } else if (!res.ok) {
         throw new Error(`PUT /api/board: ${res.status}`);
       } else {
         versionRef.current = (await res.json()).version;
         syncedJsonRef.current = json;
+        if (!hasLocalChanges()) storage.remove(UNSAVED_KEY);
       }
       setOnline(true);
     } catch (err) {
@@ -84,35 +224,65 @@ export const GlobalContextProvider = ({ children }) => {
     } finally {
       savingRef.current = false;
     }
+    // A remote change was skipped during the save. With no newer local edits, catch
+    // up now; otherwise the pending save gets a 409 and picks it up that way.
+    if (missedChangeRef.current && !hasLocalChanges()) {
+      missedChangeRef.current = false;
+      refetch();
+    }
   }
 
   // Initial load, then live updates pushed by the server.
   useEffect(() => {
-    fetchBoard().catch(() => setOnline(false));
+    refetch();
     const events = new EventSource("/api/events");
     events.onmessage = (e) => {
       const { version, origin } = JSON.parse(e.data);
       if (origin === CLIENT_ID || version === versionRef.current) return;
-      // With unsaved local edits, let the pending save resolve the conflict.
-      if (hasLocalChanges()) return;
-      fetchBoard().catch(() => setOnline(false));
+      // Mid-save or with unsaved edits, the save resolves it; remember to catch up after.
+      if (savingRef.current || hasLocalChanges()) {
+        missedChangeRef.current = true;
+        return;
+      }
+      refetch();
     };
     events.onopen = () => setOnline(true);
     events.onerror = () => setOnline(false);
+
+    // Send pending edits right away when the tab is hidden or closed.
+    const flush = () => {
+      if (document.visibilityState === "hidden") save({ keepalive: true });
+    };
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", flush);
     return () => {
       events.close();
       clearTimeout(saveTimerRef.current);
+      document.removeEventListener("visibilitychange", flush);
+      window.removeEventListener("pagehide", flush);
     };
   }, []);
 
-  // Save any local change, debounced.
+  // Keep a local copy of unsaved edits, and save them, debounced.
   useEffect(() => {
-    if (containers !== null && hasLocalChanges()) scheduleSave();
+    if (containers !== null && hasLocalChanges()) {
+      storage.set(
+        UNSAVED_KEY,
+        JSON.stringify({ baseVersion: versionRef.current, containers })
+      );
+      scheduleSave();
+    }
   }, [containers]);
 
   function loadData(rawData) {
-    const parsed = JSON.parse(rawData);
-    setContainers(Array.isArray(parsed) ? parsed : parsed.containers);
+    let imported;
+    try {
+      imported = parseContainers(rawData);
+    } catch (err) {
+      alert(`Couldn't import that file: ${err.message}`);
+      return;
+    }
+    setContainers(imported);
   }
 
   function addContainer() {
@@ -353,7 +523,7 @@ export const GlobalContextProvider = ({ children }) => {
       )}
       {containers !== null && !online && (
         <div className="fixed bottom-4 left-4 z-50 px-3 py-2 rounded-md bg-rose-900 text-white shadow-lg">
-          Board server unreachable. Changes will save when it is back.
+          Board server unreachable. Your changes are kept in this browser and will save when it is back.
         </div>
       )}
       {notice && (
@@ -364,6 +534,25 @@ export const GlobalContextProvider = ({ children }) => {
         >
           {notice}
         </button>
+      )}
+      {prompt && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-lg px-4 py-3 rounded-md bg-gray-700 text-white shadow-lg">
+          <p className="mb-3">{prompt.message}</p>
+          <div className="flex flex-wrap gap-2 justify-end">
+            {prompt.actions.map((action) => (
+              <button
+                key={action.label}
+                className="px-3 py-1 rounded-md bg-gray-800 hover:text-violet-400"
+                onClick={() => {
+                  action.run();
+                  if (!action.keepOpen) setPrompt(null);
+                }}
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+        </div>
       )}
     </GlobalContext.Provider>
   );
