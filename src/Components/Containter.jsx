@@ -1,6 +1,5 @@
 import Card from "./Card";
 import {
-  DotsSixVertical,
   DotsThreeVertical,
   PlusCircle,
 } from "@phosphor-icons/react";
@@ -20,8 +19,14 @@ export default function Container({ container }) {
   const { addCard, editContainerTitle, deleteContainer, moveCard } =
     useGlobalContext();
   const [coords, setCoords] = useState(null);
+
+  // The title input only shows while editing, so start it from the current title
+  // (which may have changed on the server since this column mounted).
+  const setEditing = (editing) => {
+    if (editing) setTitleInput(container.title);
+    setIsEditable(editing);
+  };
   const [parent] = useAutoAnimate();
-  const [cards, setCards] = useState(container.cards);
 
   const getCoords = () => {
     const buttonElement = document.getElementById(container.id);
@@ -81,7 +86,7 @@ export default function Container({ container }) {
           <input
             autoFocus
             type="text"
-            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-bold focus:outline-none focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
+            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-bold focus:outline-hidden focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
             value={titleInput}
             onChange={(e) => setTitleInput(e.target.value)}
             onKeyDown={(e) => {
@@ -115,7 +120,7 @@ export default function Container({ container }) {
           coords={coords}
           type={TYPES.CONTAINER}
           object={container}
-          setIsEditable={setIsEditable}
+          setIsEditable={setEditing}
         />
       </div>
 

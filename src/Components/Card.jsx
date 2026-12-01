@@ -6,7 +6,7 @@ import { useGlobalContext } from "../GlobalContext";
 import CardDetail from "../Modals/CardDetail";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { replaceCharacter } from "../GlobalContext";
+import { replaceCharacter } from "../boardData";
 
 export default function Card({ card }) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -20,7 +20,13 @@ export default function Card({ card }) {
 
   const { editCardTitle, addCard, deleteCard, editCardMessage } =
     useGlobalContext();
-  const [messageInput, setMessageInput] = useState(card.message);
+
+  // The title input only shows while editing, so start it from the card's current
+  // title (which may have changed on the server since this card mounted).
+  const setEditing = (editing) => {
+    if (editing) setTitleInput(card.title);
+    setIsEditable(editing);
+  };
 
   const getCoords = () => {
     const buttonElement = document.getElementById(card.id);
@@ -56,7 +62,7 @@ export default function Card({ card }) {
   };
 
   function toggleInputCheckbox(content, isTicked) {
-    let prevMessage = messageInput;
+    let prevMessage = card.message;
     const index = prevMessage.indexOf(content);
 
     if (index !== -1) {
@@ -68,13 +74,12 @@ export default function Card({ card }) {
     }
 
     saveMessage(prevMessage);
-    setMessageInput(prevMessage);
   }
 
   return (
     <div
       className={
-        `Card flex flex-col hover:cursor-pointer bg-gray-800 hover:text-violet-400 h-auto rounded-md p-2 mb-4 border-t border-t-blue-200 border-opacity-10 shadow-md transition-transform ` +
+        `Card flex flex-col hover:cursor-pointer bg-gray-800 hover:text-violet-400 h-auto rounded-md p-2 mb-4 border-t border-t-blue-200/10 shadow-md transition-transform ` +
         card.color
       }
       // style={{
@@ -82,7 +87,7 @@ export default function Card({ card }) {
       // }}
       draggable={!isEditable}
       onDragStart={drag}
-      onClick={(event) => {
+      onClick={() => {
         if (isDetailOpen === false && !isEditable) setIsDetailOpen(true);
       }}
       data-cardid={card.id}
@@ -92,7 +97,7 @@ export default function Card({ card }) {
           <input
             autoFocus
             type="text"
-            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-semibold focus:outline-none focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
+            className="w-full p-2 rounded-md bg-gray-900 border border-gray-700 text-white font-semibold focus:outline-hidden focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900 pointer-events-auto"
             value={titleInput}
             onChange={(e) => setTitleInput(e.target.value)}
             onKeyDown={(e) => {
@@ -116,15 +121,18 @@ export default function Card({ card }) {
             {card.title === "---" ? (
               <hr className="w-full h-full border border-gray-500" />
             ) : (
-              <p className="w-[90%] font-semibold break-words">{card.title}</p>
+              <p className="w-[90%] font-semibold wrap-break-word">{card.title}</p>
             )}
           </>
         )}
-        <CardDetail
-          isOpen={isDetailOpen}
-          close={() => setIsDetailOpen(false)}
-          card={card}
-        />
+        {/* Mounted only while open, so it starts from the card as it is now. */}
+        {isDetailOpen && (
+          <CardDetail
+            isOpen={isDetailOpen}
+            close={() => setIsDetailOpen(false)}
+            card={card}
+          />
+        )}
         <button
           id={card.id}
           className="p-1 justify-self-end text-white hover:bg-gray-700 rounded-md hover:text-violet-400 transition-all duration-100 pointer-events-auto"
@@ -143,14 +151,14 @@ export default function Card({ card }) {
           coords={coords}
           type={TYPES.CARD}
           object={card}
-          setIsEditable={setIsEditable}
+          setIsEditable={setEditing}
         />
       </div>
       {parseCheckboxes() ? (
         <>
           <hr className="border border-gray-700 my-2 pointer-events-none" />
+          <div className="h-full w-full p-2 pt-0 text-white pointer-events-none">
           <ReactMarkdown
-            children={parseCheckboxes()}
             remarkPlugins={[remarkGfm]}
             components={{
               input: ({ node, ...props }) => {
@@ -173,8 +181,10 @@ export default function Card({ card }) {
                 );
               },
             }}
-            className="h-full w-full p-2 pt-0 text-white pointer-events-none"
-          />
+          >
+            {parseCheckboxes()}
+          </ReactMarkdown>
+          </div>
         </>
       ) : null}
     </div>

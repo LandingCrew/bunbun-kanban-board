@@ -3,6 +3,7 @@ import { useGlobalContext } from "./GlobalContext";
 import { GearSix, Plus } from "@phosphor-icons/react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import Settings from "./Modals/Settings";
+import BoardSwitcher from "./Components/BoardSwitcher";
 import { useState } from "react";
 
 function App() {
@@ -34,7 +35,8 @@ function App() {
   return (
     <>
       <div onDragStart={dragStart} onDragEnd={dragEnd} className="relative">
-        <div className="flex justify-end items-center mt-3 mr-3">
+        <div className="flex justify-between items-center mt-3 mx-3">
+          <BoardSwitcher />
           <button
             className="p-1 justify-self-end text-white hover:bg-gray-700 rounded-md hover:text-violet-400 transition-all duration-100"
             id="settingsButton"
@@ -54,7 +56,7 @@ function App() {
           coords={coords}
         />
         <div className="w-full flex justify-center items-center select-none">
-          <h1 className="relative w-fit m-5 mb-10 px-32 pb-2 text-white font-bold text-5xl bg-gradient-to-b from-transparent from-50% to-violet-500/50 to-50%">
+          <h1 className="relative w-fit m-5 mb-10 px-32 pb-2 text-white font-bold text-5xl bg-linear-to-b from-transparent from-50% to-violet-500/50 to-50%">
             <img
               className="absolute h-24 z-10 left-3 -top-4 pointer-events-none"
               src="/logo.svg"

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import {
   ArrowCounterClockwise,
   CheckFat,
@@ -10,7 +10,7 @@ import ReactDom from "react-dom";
 import { useGlobalContext } from "../GlobalContext";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { replaceCharacter } from "../GlobalContext";
+import { replaceCharacter } from "../boardData";
 import Gallery from "../Components/Gallery";
 
 export default function CardDetail({ isOpen, close, card }) {
@@ -18,22 +18,23 @@ export default function CardDetail({ isOpen, close, card }) {
     if (card.message === "") return true;
     else return false;
   });
+  // Only used while editing; the read-only view renders card.message directly.
+  // Card mounts this component when it opens, so this starts from the current card.
   const [messageInput, setMessageInput] = useState(card.message);
-  const [titleInput, setTitleInput] = useState(card.title);
-  const { editCardMessage, editCardTitle } = useGlobalContext();
+  const { editCardMessage } = useGlobalContext();
+
+  const startEditing = () => {
+    setMessageInput(card.message);
+    setIsEditable(true);
+  };
 
   const saveMessage = (msg) => {
     editCardMessage(card, msg);
     setIsEditable(false);
   };
 
-  const saveTitle = (title) => {
-    editCardTitle(card, title);
-    setIsEditable(false);
-  };
-
   function toggleInputCheckbox(content, isTicked) {
-    let prevMessage = messageInput;
+    let prevMessage = card.message;
     const index = prevMessage.indexOf(content);
 
     if (index !== -1) {
@@ -45,7 +46,6 @@ export default function CardDetail({ isOpen, close, card }) {
     }
 
     saveMessage(prevMessage);
-    setMessageInput(prevMessage);
   }
 
   if (!isOpen) return null;
@@ -66,7 +66,7 @@ export default function CardDetail({ isOpen, close, card }) {
               <div className="w-full flex flex-row justify-end">
                 <button
                   className="mr-2 text-white hover:text-violet-400"
-                  onClick={() => setIsEditable(true)}
+                  onClick={startEditing}
                 >
                   <NotePencil size={30} />
                 </button>
@@ -78,14 +78,14 @@ export default function CardDetail({ isOpen, close, card }) {
                 </button>
               </div>
 
-              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold break-words text-5xl bg-gradient-to-b from-transparent from-50% to-violet-500/50 to-50%">
+              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold wrap-break-word text-5xl bg-linear-to-b from-transparent from-50% to-violet-500/50 to-50%">
                 {card.title}
               </h1>
 
               <hr className="w-full mb-5 border-2 border-gray-700" />
 
+              <div className="CardDetail h-full w-full p-3 text-white selection:bg-violet-200 selection:text-violet-900 overflow-y-scroll">
               <ReactMarkdown
-                children={card.message}
                 remarkPlugins={[remarkGfm]}
                 components={{
                   input: ({ node, ...props }) => {
@@ -104,8 +104,10 @@ export default function CardDetail({ isOpen, close, card }) {
                     );
                   },
                 }}
-                className="CardDetail h-full w-full p-3 text-white selection:bg-violet-200 selection:text-violet-900 overflow-y-scroll"
-              />
+              >
+                {card.message}
+              </ReactMarkdown>
+              </div>
               <Gallery card={card} />
             </>
           ) : (
@@ -124,7 +126,6 @@ export default function CardDetail({ isOpen, close, card }) {
                   onClick={() => {
                     setIsEditable(false);
                     setMessageInput(card.message);
-                    setTitleInput(card.title);
                   }}
                   className="text-white hover:text-rose-400"
                 >
@@ -151,7 +152,7 @@ export default function CardDetail({ isOpen, close, card }) {
                 </button>
               </div>
 
-              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold text-5xl bg-gradient-to-b from-transparent from-50% to-violet-500/50 to-50%">
+              <h1 className=" mx-5 mb-8 px-3 pb-2 text-center text-white font-bold text-5xl bg-linear-to-b from-transparent from-50% to-violet-500/50 to-50%">
                 {card.title}
               </h1>
 
@@ -159,7 +160,7 @@ export default function CardDetail({ isOpen, close, card }) {
 
               <textarea
                 className=" h-full w-full p-2 rounded-md bg-gray-900 border-2 border-gray-700 text-white 
-                focus:outline-none focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900
+                focus:outline-hidden focus:border-violet-400 caret-violet-400 selection:bg-violet-200 selection:text-violet-900
                 resize-none"
                 onChange={(e) => setMessageInput(e.target.value)}
                 value={messageInput}
