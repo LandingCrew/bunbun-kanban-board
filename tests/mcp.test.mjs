@@ -11,18 +11,22 @@ const data = path.join(work, "board.json");
 const board = () => JSON.parse(fs.readFileSync(data, "utf8"));
 const cards = () => board().containers.flatMap((c) => c.cards);
 
-function connect(extraEnv = {}) {
+function connect(extraEnv = {}, cwd = undefined) {
   const client = new Client({ name: "bunbun-test", version: "1.0.0" });
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(repo, "mcp", "server.js")],
     env: { ...process.env, BUNBUN_HOME: work, BUNBUN_DATA: data, ...extraEnv },
     stderr: "ignore",
+    cwd,
   });
   return client.connect(transport).then(() => client);
 }
 let client;
 let projectClient;
+let cwdClient;
+const projectDir = tempDir("bunbun-mcp-project-");
+const outsideDir = tempDir("bunbun-mcp-outside-");
 
 async function call(name, args = {}, via = client) {
   const res = await via.callTool({ name, arguments: args });
@@ -92,13 +96,22 @@ try {
   const customFile = path.join(work, "repo", ".bunbun", "board.json");
   r = await call("create_namespace", { name: "custom", path: customFile });
   check("create_namespace at a given path", r.ok && fs.existsSync(customFile), r.text);
+  r = await call("create_namespace", { name: "outside", path: path.join(outsideDir, "board.json") });
+  check("create_namespace refuses a path outside the allowed folders", !r.ok && !fs.existsSync(path.join(outsideDir, "board.json")), r.text);
+  r = await call("create_namespace", { name: "unc", path: "//server/share/board.json" });
+  check("create_namespace refuses a network path", !r.ok, r.text);
+  // Started in a project folder (as Claude Code does), the server may put a board there.
+  cwdClient = await connect({}, projectDir);
+  const repoBoard = path.join(projectDir, ".bunbun", "board.json");
+  r = await call("create_namespace", { name: "inrepo", path: repoBoard }, cwdClient);
+  check("create_namespace allows the server's working folder", r.ok && fs.existsSync(repoBoard), r.text);
   r = await call("create_namespace", { name: "rel", path: "board.json" });
   check("create_namespace refuses a relative path", !r.ok, r.text);
   r = await call("create_namespace", { name: "Has Spaces" });
   check("create_namespace refuses a bad name", !r.ok, r.text);
 
   r = await call("list_namespaces");
-  check("list_namespaces", r.ok && ["default", "proj", "custom"].every((n) => r.text.includes(`- ${n}`)) && r.text.includes(customFile), r.text);
+  check("list_namespaces", r.ok && ["default", "proj", "custom", "inrepo"].every((n) => r.text.includes(`- ${n}`)) && r.text.includes(customFile), r.text);
 
   r = await call("create_card", { namespace: "proj", column: "Backlog", title: "Proj card" });
   const projCards = () => JSON.parse(fs.readFileSync(projFile, "utf8")).containers.flatMap((c) => c.cards);
@@ -129,6 +142,7 @@ try {
 } finally {
   await client?.close().catch(() => {});
   await projectClient?.close().catch(() => {});
-  fs.rmSync(work, { recursive: true, force: true });
+  await cwdClient?.close().catch(() => {});
+  for (const dir of [work, projectDir, outsideDir]) fs.rmSync(dir, { recursive: true, force: true });
 }
 finish();

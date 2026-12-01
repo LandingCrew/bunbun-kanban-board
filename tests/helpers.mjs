@@ -52,7 +52,7 @@ export function filesUnder(dir) {
  * Starts server/index.js (needs dist/; run `npm run build` first). `home` is the
  * data folder (namespace registry, boards/); `data` the default board's file.
  */
-export async function startServer({ port, data, home = path.dirname(data) }) {
+export async function startServer({ port, data, home = path.dirname(data), env = {} }) {
   if (!fs.existsSync(path.join(repo, "dist", "index.html"))) {
     throw new Error("dist/ is missing; run `npm run build` first");
   }
@@ -64,6 +64,7 @@ export async function startServer({ port, data, home = path.dirname(data) }) {
       BUNBUN_HOME: home,
       BUNBUN_DATA: data,
       HOST: "127.0.0.1",
+      ...env,
     },
     stdio: "ignore",
   });

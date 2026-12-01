@@ -92,6 +92,11 @@ lists them, switches between them and creates new ones; the open board is in the
 - A new namespace's board goes in `data/boards/<name>.json`, unless you give an absolute
   `.json` path, for example inside the project's own repo
   (`D:/code/my-project/.bunbun/board.json`). An existing board file there is adopted as is.
+- Such a path must be inside the data folder or a folder listed in `BUNBUN_BOARD_ROOTS`
+  (separated by `;` on Windows, `:` elsewhere), e.g. `BUNBUN_BOARD_ROOTS=D:/code`. The MCP
+  server also allows its working folder, which is the project when Claude Code starts it.
+  Network (UNC) and device paths are always refused. This keeps the API from being used to
+  write files anywhere on disk.
 - Names are lowercase letters, digits, `-` and `_`.
 - Removing a namespace only unregisters it; its board file stays on disk.
 

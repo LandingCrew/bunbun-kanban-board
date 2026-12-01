@@ -137,7 +137,8 @@ export default function BoardSwitcher() {
                 />
                 <input
                   className="p-1 px-2 rounded-md bg-gray-900 border border-gray-700 text-sm focus:outline-hidden focus:border-violet-400"
-                  placeholder="Board file (optional absolute .json path)"
+                  placeholder="Board file (optional .json path)"
+                  title="Absolute path of a .json file inside the data folder or a folder listed in BUNBUN_BOARD_ROOTS"
                   value={path}
                   onChange={(e) => setPath(e.target.value)}
                   aria-label="Board file path"

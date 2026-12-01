@@ -8,6 +8,7 @@
 // BUNBUN_NAMESPACE set points Claude at that project's board.
 
 import crypto from "node:crypto";
+import nodePath from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -17,10 +18,17 @@ import {
   getNamespace,
   createNamespace,
   removeNamespace,
+  boardRoots,
   NAME_RULES,
 } from "../server/namespaces.js";
 
 const DEFAULT_NS = process.env.BUNBUN_NAMESPACE?.trim() || "default";
+
+// Folders a namespace's board file may be created in. Besides the data folder and
+// BUNBUN_BOARD_ROOTS, that's this server's working folder: Claude Code starts it in
+// the project, so a project's board can live in its repo. A drive root is too broad.
+const cwd = process.cwd();
+const BOARD_ROOTS = boardRoots(nodePath.parse(cwd).root === cwd ? [] : [cwd]);
 
 const server = new McpServer({ name: "bunbun-board", version: "1.0.0" });
 
@@ -158,11 +166,13 @@ tool(
       path: z
         .string()
         .optional()
-        .describe("Absolute path of the board's .json file (default: the bunbun data folder)"),
+        .describe(
+          `Absolute path of the board's .json file (default: the bunbun data folder). It must be inside one of: ${BOARD_ROOTS.join(", ")}`
+        ),
     },
   },
   ({ name, path }) => {
-    const created = createNamespace(name, path);
+    const created = createNamespace(name, path, { roots: BOARD_ROOTS });
     const verb = created.existed ? "Adopted" : "Created";
     return `${verb} namespace "${created.name}" with board file ${created.file}. In the browser it's at /#/${created.name}.`;
   }

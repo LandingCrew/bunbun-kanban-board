@@ -9,6 +9,10 @@ import { repo, sleep, tempDir, check, finish, fail, startServer, filesUnder } fr
 const PORT = 4399;
 const work = tempDir("bunbun-server-test-");
 const data = path.join(work, "board.json");
+// Folders outside the data folder: one allowed through BUNBUN_BOARD_ROOTS, one not.
+const allowedRoot = tempDir("bunbun-allowed-root-");
+const outsideRoot = tempDir("bunbun-outside-root-");
+const BS = String.fromCharCode(92); // backslash
 
 function request(method, p, { headers = {}, body } = {}) {
   return new Promise((resolve) => {
@@ -25,7 +29,7 @@ function request(method, p, { headers = {}, body } = {}) {
 
 let server;
 try {
-  server = await startServer({ port: PORT, data });
+  server = await startServer({ port: PORT, data, env: { BUNBUN_BOARD_ROOTS: allowedRoot } });
 
   let r = await request("GET", "/%");
   check("malformed URL answers 400", r.status === 400, r.status);
@@ -90,6 +94,27 @@ try {
   check("create namespace at a given path", r.status === 201 && fs.existsSync(customFile), `${r.status} ${r.body}`);
   r = await json("POST", "/api/namespaces", { name: "custom2", path: customFile });
   check("a file can't belong to two namespaces", r.status === 409, r.status);
+
+  // Explicit paths must stay inside the data folder or BUNBUN_BOARD_ROOTS.
+  r = await json("POST", "/api/namespaces", { name: "outside", path: path.join(outsideRoot, "board.json") });
+  check("path outside the allowed folders refused", r.status === 403 && !fs.existsSync(path.join(outsideRoot, "board.json")), `${r.status} ${r.body}`);
+  r = await json("POST", "/api/namespaces", { name: "escape", path: path.join(work, "..", path.basename(outsideRoot), "x.json") });
+  check("'..' can't climb out of the data folder", r.status === 403, r.status);
+  const allowedFile = path.join(allowedRoot, "project", "board.json");
+  r = await json("POST", "/api/namespaces", { name: "rooted", path: allowedFile });
+  check("BUNBUN_BOARD_ROOTS allows a folder", r.status === 201 && fs.existsSync(allowedFile), `${r.status} ${r.body}`);
+  for (const [label, p] of [
+    ["UNC path", `${BS}${BS}server${BS}share${BS}board.json`],
+    ["forward-slash UNC path", "//server/share/board.json"],
+    ["device path", `${BS}${BS}?${BS}${work}${BS}device.json`],
+  ]) {
+    r = await json("POST", "/api/namespaces", { name: "unc", path: p });
+    check(`${label} refused`, r.status === 400, `${r.status} ${r.body}`);
+  }
+  if (process.platform === "win32") {
+    r = await json("POST", "/api/namespaces", { name: "ads", path: path.join(work, "x.json:stream.json") });
+    check("alternate data stream refused", r.status === 400, r.status);
+  }
 
   const notBoard = path.join(work, "not-a-board.json");
   fs.writeFileSync(notBoard, JSON.stringify({ hello: "world" }));
@@ -181,6 +206,6 @@ try {
   fail(err);
 } finally {
   await server?.stop();
-  fs.rmSync(work, { recursive: true, force: true });
+  for (const dir of [work, allowedRoot, outsideRoot]) fs.rmSync(dir, { recursive: true, force: true });
 }
 finish();
