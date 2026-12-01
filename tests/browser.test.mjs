@@ -32,8 +32,8 @@ const URL_ = `http://127.0.0.1:${PORT}/`;
 const work = tempDir("bunbun-browser-test-");
 const data = path.join(work, "board.json");
 // Writes from "another process" (like the MCP server) go through the same store module.
-process.env.BUNBUN_DATA = data;
-const store = await import(pathToFileURL(path.join(repo, "server/store.js")));
+const { createStore } = await import(pathToFileURL(path.join(repo, "server/store.js")));
+const store = createStore(data);
 
 const board = () => JSON.parse(fs.readFileSync(data, "utf8"));
 const allCards = () => board().containers.flatMap((c) => c.cards);
@@ -211,6 +211,53 @@ try {
   await sleep(200);
   await (await page.$("input[type=file]")).setInputFiles(good);
   check("valid import saved", await waitFor(() => board().containers.map((c) => c.title).join() === "Imported col"));
+
+  // ---- namespaces ----
+  await page.reload(); // closes the settings menu left open by the import
+  await waitFor(() => hasText(page, "Imported col"));
+  await page.click("#boardSwitcher");
+  await page.waitForSelector("#portal input[aria-label='New board name']");
+  await page.fill("#portal input[aria-label='New board name']", "web");
+  await page.click("#portal button[type=submit]");
+  const webFile = path.join(work, "boards", "web.json");
+  check("new board created from the switcher", await waitFor(() => fs.existsSync(webFile)));
+  check("switched to the new board", await waitFor(async () => (await page.evaluate(() => location.hash)) === "#/web" && hasText(page, "Backlog")));
+  check("page title names the board", (await page.title()).startsWith("web"), await page.title());
+  check("new board is empty", !(await hasText(page, "Imported col")));
+
+  await page.evaluate(() => document.querySelector(".Container button.h-8.w-8").click());
+  await sleep(200);
+  await page.keyboard.type("Web card");
+  await page.keyboard.press("Enter");
+  const webCards = () => JSON.parse(fs.readFileSync(webFile, "utf8")).containers.flatMap((c) => c.cards);
+  check("edits save to that board's file", await waitFor(() => webCards().some((c) => c.title === "Web card")));
+  check("other boards untouched", !allCards().some((c) => c.title === "Web card"));
+
+  createStore(webFile).updateBoard((cs) => {
+    cs[0].cards.push({ id: "web-ext", title: "Web external", message: "", images: [], color: "text-white" });
+  });
+  check("live reload works per board", await waitFor(() => page.$('[data-cardid="web-ext"]')));
+  store.updateBoard((cs) => {
+    cs[0].cards.push({ id: "default-ext", title: "Default external", message: "", images: [], color: "text-white" });
+  });
+  await sleep(800);
+  check("other boards' changes don't show", !(await page.$('[data-cardid="default-ext"]')));
+
+  await page.evaluate(() => { location.hash = "#/"; });
+  check("switching back shows the default board", await waitFor(() => hasText(page, "Imported col") && hasText(page, "Default external")));
+  await page.evaluate(() => { location.hash = "#/web"; });
+  check("and forward again", await waitFor(() => hasText(page, "Web card")));
+
+  await page.evaluate(() => { location.hash = "#/nope"; });
+  check("unknown board explained", await waitFor(() => hasText(page, "no board called")));
+
+  await page.evaluate(() => { location.hash = "#/web"; });
+  await waitFor(() => hasText(page, "Web card"));
+  await page.click("#boardSwitcher");
+  await page.waitForSelector("#portal button[aria-label='Remove web']");
+  await page.click("#portal button[aria-label='Remove web']");
+  check("removing the open board goes to default", await waitFor(async () => (await page.evaluate(() => location.hash)) === "#/" && hasText(page, "Imported col")));
+  check("removed board's file kept", fs.existsSync(webFile) && webCards().some((c) => c.title === "Web card"));
 
   check("no uncaught page errors", pageErrors.length === 0, pageErrors.join(" | "));
 } catch (err) {

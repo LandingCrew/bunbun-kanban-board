@@ -1,12 +1,24 @@
-// HTTP API for the board, as a connect-style middleware so it can run inside
+// HTTP API for the boards, as a connect-style middleware so it can run inside
 // the Vite dev/preview server or the standalone server in server/index.js.
 //
-//   GET  /api/board   -> { version, updatedAt, containers }
-//   PUT  /api/board   <- { baseVersion, containers }   (409 + current board if stale)
-//   GET  /api/events  -> server-sent events: { version, origin } on every change
+//   GET    /api/namespaces          -> { namespaces: [{ name, file }] }
+//   POST   /api/namespaces          <- { name, path? }   (201 + { name, file })
+//   DELETE /api/namespaces/:name    unregisters it; the board file is kept
+//   GET    /api/ns/:name/board      -> { version, updatedAt, containers }
+//   PUT    /api/ns/:name/board      <- { baseVersion, containers }   (409 + current board if stale)
+//   GET    /api/ns/:name/events     -> server-sent events: { version, origin } on every change
+//
+// /api/board and /api/events are the same as /api/ns/default/...
 
 import net from "node:net";
-import { readBoard, replaceBoard, watchBoard, DATA_FILE } from "./store.js";
+import {
+  listNamespaces,
+  getNamespace,
+  createNamespace,
+  removeNamespace,
+  DEFAULT_NAMESPACE,
+  REGISTRY_FILE,
+} from "./namespaces.js";
 
 const MAX_BODY = 100 * 1024 * 1024; // images are stored inline as data URLs
 
@@ -48,20 +60,28 @@ function isSameOrigin(req) {
 }
 
 export function createApi() {
-  const clients = new Set();
-  let lastBroadcast = null;
+  // One channel per board file: the open event streams, and a watcher that sees
+  // changes from other processes (the MCP server, hand edits). Started on first use.
+  const channels = new Map();
 
-  // Versions can go down (file deleted, a backup restored), so compare for any change.
-  function broadcast(board, origin = null) {
-    if (board.version === lastBroadcast) return;
-    lastBroadcast = board.version;
-    const msg = `data: ${JSON.stringify({ version: board.version, origin })}\n\n`;
-    for (const res of clients) res.write(msg);
+  function channel(ns) {
+    let ch = channels.get(ns.file);
+    if (ch) return ch;
+    ch = { clients: new Set(), lastBroadcast: null };
+    // Versions can go down (file deleted, a backup restored), so compare for any change.
+    ch.broadcast = (board, origin = null) => {
+      if (board.version === ch.lastBroadcast) return;
+      ch.lastBroadcast = board.version;
+      const msg = `data: ${JSON.stringify({ version: board.version, origin })}\n\n`;
+      for (const res of ch.clients) res.write(msg);
+    };
+    channels.set(ns.file, ch);
+    ns.store.watchBoard((board) => ch.broadcast(board));
+    return ch;
   }
 
-  // Changes from other processes (the MCP server, hand edits) arrive through the file watcher.
-  watchBoard((board) => broadcast(board));
-  console.log(`[bunbun] board file: ${DATA_FILE}`);
+  console.log(`[bunbun] namespaces: ${REGISTRY_FILE}`);
+  console.log(`[bunbun] default board: ${getNamespace(DEFAULT_NAMESPACE).file}`);
 
   function send(res, status, body) {
     res.statusCode = status;
@@ -86,6 +106,15 @@ export function createApi() {
     });
   }
 
+  async function readJson(req) {
+    const text = await readBody(req);
+    try {
+      return JSON.parse(text || "{}");
+    } catch {
+      throw Object.assign(new Error("The request body isn't valid JSON."), { status: 400 });
+    }
+  }
+
   return async function api(req, res, next) {
     let url;
     try {
@@ -105,40 +134,75 @@ export function createApi() {
     }
 
     try {
-      if (url.pathname === "/api/board" && req.method === "GET") {
-        return send(res, 200, readBoard());
+      if (url.pathname === "/api/namespaces") {
+        if (req.method === "GET") {
+          return send(res, 200, { namespaces: listNamespaces() });
+        }
+        if (req.method === "POST") {
+          const { name, path } = await readJson(req);
+          const created = createNamespace(name, path);
+          return send(res, 201, { name: created.name, file: created.file });
+        }
+        return send(res, 405, { error: "Method not allowed" });
       }
 
-      if (url.pathname === "/api/board" && req.method === "PUT") {
-        const { baseVersion, containers } = JSON.parse(await readBody(req));
-        const result = replaceBoard(containers, baseVersion);
+      const removal = url.pathname.match(/^\/api\/namespaces\/([^/]+)$/);
+      if (removal) {
+        if (req.method !== "DELETE") return send(res, 405, { error: "Method not allowed" });
+        return send(res, 200, removeNamespace(decodeURIComponent(removal[1])));
+      }
+
+      // Which board, and which resource of it.
+      let name, resource;
+      const scoped = url.pathname.match(/^\/api\/ns\/([^/]+)\/(board|events)$/);
+      if (scoped) {
+        name = decodeURIComponent(scoped[1]);
+        resource = scoped[2];
+      } else if (url.pathname === "/api/board" || url.pathname === "/api/events") {
+        name = DEFAULT_NAMESPACE;
+        resource = url.pathname.slice("/api/".length);
+      } else {
+        return send(res, 404, { error: "Not found" });
+      }
+      const ns = getNamespace(name);
+      const ch = channel(ns);
+
+      if (resource === "board" && req.method === "GET") {
+        return send(res, 200, ns.store.readBoard());
+      }
+
+      if (resource === "board" && req.method === "PUT") {
+        const { baseVersion, containers } = await readJson(req);
+        const result = ns.store.replaceBoard(containers, baseVersion);
         if (!result.ok) return send(res, 409, result.board);
-        broadcast(result.board, req.headers["x-client-id"] || null);
+        ch.broadcast(result.board, req.headers["x-client-id"] || null);
         return send(res, 200, { version: result.board.version, updatedAt: result.board.updatedAt });
       }
 
-      if (url.pathname === "/api/events" && req.method === "GET") {
-        const { version } = readBoard();
+      if (resource === "events" && req.method === "GET") {
+        const { version } = ns.store.readBoard();
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-store",
           Connection: "keep-alive",
         });
         res.write(`data: ${JSON.stringify({ version, origin: null })}\n\n`);
-        clients.add(res);
+        ch.clients.add(res);
         const ping = setInterval(() => res.write(": ping\n\n"), 25_000);
         req.on("close", () => {
           clearInterval(ping);
-          clients.delete(res);
+          ch.clients.delete(res);
         });
         return;
       }
 
-      send(res, 404, { error: "Not found" });
+      send(res, 405, { error: "Method not allowed" });
     } catch (err) {
-      console.error(`[bunbun] ${req.method} ${url.pathname}:`, err);
+      // A bad percent-escape in the URL is the client's fault.
+      const status = err.status || (err instanceof URIError ? 400 : 500);
+      if (status >= 500) console.error(`[bunbun] ${req.method} ${url.pathname}:`, err);
       if (res.headersSent) res.end();
-      else send(res, err.status || 500, { error: err.message });
+      else send(res, status, { error: err.message });
     }
   };
 }

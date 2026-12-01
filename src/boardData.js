@@ -54,3 +54,19 @@ export function parseContainers(raw) {
     })),
   }));
 }
+
+export const DEFAULT_NAMESPACE = "default";
+
+// The board shown is picked by the URL hash: #/<namespace>, or the default board.
+export function namespaceFromHash(hash = window.location.hash) {
+  const match = hash.match(/^#\/([^/?#]+)/);
+  if (!match) return DEFAULT_NAMESPACE;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return DEFAULT_NAMESPACE;
+  }
+}
+
+export const hashFor = (namespace) =>
+  namespace === DEFAULT_NAMESPACE ? "#/" : `#/${encodeURIComponent(namespace)}`;

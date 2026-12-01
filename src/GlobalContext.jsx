@@ -2,7 +2,7 @@ import React, { useState, useContext, useEffect, useRef } from "react";
 import { CardClass, ContainerClass, uuid } from "./Classes/Classes";
 import { DIRECTIONS } from "./Classes/Directions";
 import { COLORS } from "./Classes/Colors";
-import { downloadText, parseContainers } from "./boardData";
+import { downloadText, parseContainers, DEFAULT_NAMESPACE } from "./boardData";
 
 // Identifies this tab, so the server's change events for our own saves can be ignored.
 const CLIENT_ID = uuid();
@@ -14,8 +14,9 @@ const KEEPALIVE_MAX_BYTES = 60 * 1024;
 const LEGACY_KEY = "userData";
 const LEGACY_HANDLED_KEY = "bunbun.legacyImportHandled";
 // A local copy of edits the server hasn't confirmed yet, so closing the tab
-// (or the server being down) doesn't lose them.
-const UNSAVED_KEY = "bunbun.unsaved";
+// (or the server being down) doesn't lose them. One per namespace.
+const unsavedKeyFor = (namespace) =>
+  namespace === DEFAULT_NAMESPACE ? "bunbun.unsaved" : `bunbun.unsaved.${namespace}`;
 
 // localStorage can be missing, full, or blocked; none of that should break the board.
 const storage = {
@@ -49,9 +50,14 @@ const isFreshBoard = (board) =>
 const GlobalContext = React.createContext({});
 export const useGlobalContext = () => useContext(GlobalContext);
 
-export const GlobalContextProvider = ({ children }) => {
-  // The board lives on the server (data/board.json); null until the first load.
+// Render with key={namespace}, so switching boards starts a fresh provider.
+export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE }) => {
+  const API = `/api/ns/${encodeURIComponent(namespace)}`;
+  const UNSAVED_KEY = unsavedKeyFor(namespace);
+
+  // The board lives on the server, in the namespace's board file; null until loaded.
   const [containers, setContainers] = useState(null);
+  const [missing, setMissing] = useState(false); // no such namespace
   const [online, setOnline] = useState(true);
   const [notice, setNotice] = useState(null);
   // A question for the user: { message, actions: [{ label, run, keepOpen? }] }.
@@ -79,8 +85,12 @@ export const GlobalContextProvider = ({ children }) => {
   }
 
   async function fetchBoard() {
-    const res = await fetch("/api/board", { cache: "no-store" });
-    if (!res.ok) throw new Error(`GET /api/board: ${res.status}`);
+    const res = await fetch(`${API}/board`, { cache: "no-store" });
+    if (res.status === 404) {
+      setMissing(true);
+      return;
+    }
+    if (!res.ok) throw new Error(`GET ${API}/board: ${res.status}`);
     const board = await res.json();
     setOnline(true);
     // The user edited, or a save started, while this request was in flight. Don't
@@ -92,7 +102,8 @@ export const GlobalContextProvider = ({ children }) => {
     adopt(board);
     if (!loadedRef.current) {
       loadedRef.current = true;
-      if (!recoverUnsavedEdits(board)) offerLegacyImport(board);
+      // Only the default board can be the one the original app kept in this browser.
+      if (!recoverUnsavedEdits(board) && namespace === DEFAULT_NAMESPACE) offerLegacyImport(board);
     } else {
       storage.remove(UNSAVED_KEY);
     }
@@ -188,7 +199,7 @@ export const GlobalContextProvider = ({ children }) => {
     const body = JSON.stringify({ baseVersion: versionRef.current, containers: snapshot });
     savingRef.current = true;
     try {
-      const res = await fetch("/api/board", {
+      const res = await fetch(`${API}/board`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-Client-Id": CLIENT_ID },
         body,
@@ -202,7 +213,7 @@ export const GlobalContextProvider = ({ children }) => {
         storage.remove(UNSAVED_KEY);
         setNotice("The board changed elsewhere at the same moment, so your last edit was replaced by the latest version.");
       } else if (!res.ok) {
-        throw new Error(`PUT /api/board: ${res.status}`);
+        throw new Error(`PUT ${API}/board: ${res.status}`);
       } else {
         versionRef.current = (await res.json()).version;
         syncedJsonRef.current = json;
@@ -230,7 +241,7 @@ export const GlobalContextProvider = ({ children }) => {
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- fetching data on mount
     refetch();
-    const events = new EventSource("/api/events");
+    const events = new EventSource(`${API}/events`);
     events.onmessage = (e) => {
       const { version, origin } = JSON.parse(e.data);
       if (origin === CLIENT_ID || version === versionRef.current) return;
@@ -242,7 +253,11 @@ export const GlobalContextProvider = ({ children }) => {
       refetch();
     };
     events.onopen = () => setOnline(true);
-    events.onerror = () => setOnline(false);
+    events.onerror = () => {
+      // An unknown namespace answers 404; stop retrying.
+      if (events.readyState === EventSource.CLOSED) return;
+      setOnline(false);
+    };
 
     // Send pending edits right away when the tab is hidden or closed.
     const flush = () => {
@@ -252,7 +267,8 @@ export const GlobalContextProvider = ({ children }) => {
     window.addEventListener("pagehide", flush);
     return () => {
       events.close();
-      clearTimeout(saveTimerRef.current);
+      // Switching boards: send this one's pending edits now.
+      save({ keepalive: true });
       document.removeEventListener("visibilitychange", flush);
       window.removeEventListener("pagehide", flush);
     };
@@ -495,6 +511,7 @@ export const GlobalContextProvider = ({ children }) => {
   return (
     <GlobalContext.Provider
       value={{
+        namespace,
         containers,
         addCard,
         addContainer,
@@ -511,7 +528,14 @@ export const GlobalContextProvider = ({ children }) => {
         loadData,
       }}
     >
-      {containers === null ? (
+      {missing ? (
+        <div className="h-screen flex flex-col gap-3 items-center justify-center text-white">
+          <p>There&apos;s no board called &quot;{namespace}&quot;.</p>
+          <a className="text-violet-400 hover:underline" href="#/">
+            Go to the default board
+          </a>
+        </div>
+      ) : containers === null ? (
         <div className="h-screen flex items-center justify-center text-white">
           {online ? "Loading board…" : "Can't reach the board server. Is it running?"}
         </div>

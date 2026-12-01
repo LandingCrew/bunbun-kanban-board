@@ -41,14 +41,30 @@ export async function waitFor(fn, ms = 4000) {
   }
 }
 
-/** Starts server/index.js (needs dist/; run `npm run build` first). */
-export async function startServer({ port, data }) {
+/** Lists every file under `dir`, as paths relative to it. */
+export function filesUnder(dir) {
+  return fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => path.relative(dir, path.join(e.parentPath, e.name)));
+}
+
+/**
+ * Starts server/index.js (needs dist/; run `npm run build` first). `home` is the
+ * data folder (namespace registry, boards/); `data` the default board's file.
+ */
+export async function startServer({ port, data, home = path.dirname(data) }) {
   if (!fs.existsSync(path.join(repo, "dist", "index.html"))) {
     throw new Error("dist/ is missing; run `npm run build` first");
   }
   const proc = spawn(process.execPath, ["server/index.js"], {
     cwd: repo,
-    env: { ...process.env, PORT: String(port), BUNBUN_DATA: data, HOST: "127.0.0.1" },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      BUNBUN_HOME: home,
+      BUNBUN_DATA: data,
+      HOST: "127.0.0.1",
+    },
     stdio: "ignore",
   });
   const up = await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/api/board`)).ok, 10000);

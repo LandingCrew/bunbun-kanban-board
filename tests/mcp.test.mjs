@@ -11,27 +11,33 @@ const data = path.join(work, "board.json");
 const board = () => JSON.parse(fs.readFileSync(data, "utf8"));
 const cards = () => board().containers.flatMap((c) => c.cards);
 
-const client = new Client({ name: "bunbun-test", version: "1.0.0" });
-const transport = new StdioClientTransport({
-  command: process.execPath,
-  args: [path.join(repo, "mcp", "server.js")],
-  env: { ...process.env, BUNBUN_DATA: data },
-  stderr: "ignore",
-});
+function connect(extraEnv = {}) {
+  const client = new Client({ name: "bunbun-test", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(repo, "mcp", "server.js")],
+    env: { ...process.env, BUNBUN_HOME: work, BUNBUN_DATA: data, ...extraEnv },
+    stderr: "ignore",
+  });
+  return client.connect(transport).then(() => client);
+}
+let client;
+let projectClient;
 
-async function call(name, args = {}) {
-  const res = await client.callTool({ name, arguments: args });
+async function call(name, args = {}, via = client) {
+  const res = await via.callTool({ name, arguments: args });
   const text = res.content.map((c) => c.text || "").join("\n");
   return { ok: !res.isError, text };
 }
 
 try {
-  await client.connect(transport);
+  client = await connect();
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
   const expected = [
-    "create_card", "create_column", "delete_card", "delete_column", "get_card",
-    "list_board", "move_card", "search_cards", "update_card", "update_column",
+    "create_card", "create_column", "create_namespace", "delete_card", "delete_column", "get_card",
+    "list_board", "list_namespaces", "move_card", "remove_namespace", "search_cards", "update_card",
+    "update_column",
   ];
   check("all tools listed", JSON.stringify(names) === JSON.stringify(expected), names.join(","));
 
@@ -78,10 +84,51 @@ try {
 
   check("every write bumped the version", board().version >= 8, String(board().version));
   check("lock released", !fs.existsSync(data + ".lock"));
+
+  // ---- namespaces ----
+  r = await call("create_namespace", { name: "proj" });
+  const projFile = path.join(work, "boards", "proj.json");
+  check("create_namespace in the data folder", r.ok && fs.existsSync(projFile), r.text);
+  const customFile = path.join(work, "repo", ".bunbun", "board.json");
+  r = await call("create_namespace", { name: "custom", path: customFile });
+  check("create_namespace at a given path", r.ok && fs.existsSync(customFile), r.text);
+  r = await call("create_namespace", { name: "rel", path: "board.json" });
+  check("create_namespace refuses a relative path", !r.ok, r.text);
+  r = await call("create_namespace", { name: "Has Spaces" });
+  check("create_namespace refuses a bad name", !r.ok, r.text);
+
+  r = await call("list_namespaces");
+  check("list_namespaces", r.ok && ["default", "proj", "custom"].every((n) => r.text.includes(`- ${n}`)) && r.text.includes(customFile), r.text);
+
+  r = await call("create_card", { namespace: "proj", column: "Backlog", title: "Proj card" });
+  const projCards = () => JSON.parse(fs.readFileSync(projFile, "utf8")).containers.flatMap((c) => c.cards);
+  check("namespace argument picks the board", r.ok && projCards().some((c) => c.title === "Proj card") && !cards().some((c) => c.title === "Proj card"), r.text);
+  r = await call("list_board", { namespace: "proj" });
+  check("list_board names its namespace", r.ok && r.text.startsWith('Board "proj"') && r.text.includes("Proj card"), r.text);
+  r = await call("search_cards", { query: "Proj card" });
+  check("without a namespace, tools use default", r.ok && r.text.startsWith("No cards match"), r.text);
+  r = await call("list_board", { namespace: "nope" });
+  check("unknown namespace is an error", !r.ok && r.text.includes("No namespace"), r.text);
+
+  // BUNBUN_NAMESPACE sets the default, as a per-project registration would.
+  projectClient = await connect({ BUNBUN_NAMESPACE: "custom" });
+  r = await call("create_card", { column: "To do", title: "Repo card" }, projectClient);
+  const customCards = () => JSON.parse(fs.readFileSync(customFile, "utf8")).containers.flatMap((c) => c.cards);
+  check("BUNBUN_NAMESPACE picks the default board", r.ok && customCards().some((c) => c.title === "Repo card"), r.text);
+  r = await call("list_namespaces", {}, projectClient);
+  check("list_namespaces marks the tools' default", r.ok && r.text.includes("- custom (default for tools)"), r.text);
+
+  r = await call("remove_namespace", { name: "proj" });
+  check("remove_namespace keeps the file", r.ok && fs.existsSync(projFile), r.text);
+  r = await call("list_board", { namespace: "proj" });
+  check("removed namespace is gone", !r.ok, r.text);
+  r = await call("remove_namespace", { name: "default" });
+  check("default can't be removed", !r.ok, r.text);
 } catch (err) {
   fail(err);
 } finally {
-  await client.close().catch(() => {});
+  await client?.close().catch(() => {});
+  await projectClient?.close().catch(() => {});
   fs.rmSync(work, { recursive: true, force: true });
 }
 finish();

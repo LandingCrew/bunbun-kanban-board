@@ -1,13 +1,26 @@
 #!/usr/bin/env node
-// MCP server (stdio) for the Bunbun board. It edits data/board.json through
-// the same locked store as the web server; open browsers pick the change up
+// MCP server (stdio) for Bunbun boards. It edits the board files through the
+// same locked store as the web server; open browsers pick the change up
 // through the server's file watcher and refresh on their own.
+//
+// Every board tool takes an optional `namespace`. Without one it uses
+// BUNBUN_NAMESPACE, or "default", so registering this server per project with
+// BUNBUN_NAMESPACE set points Claude at that project's board.
 
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { readBoard, updateBoard, COLORS, colorName, DATA_FILE } from "../server/store.js";
+import { COLORS, colorName } from "../server/store.js";
+import {
+  listNamespaces,
+  getNamespace,
+  createNamespace,
+  removeNamespace,
+  NAME_RULES,
+} from "../server/namespaces.js";
+
+const DEFAULT_NS = process.env.BUNBUN_NAMESPACE?.trim() || "default";
 
 const server = new McpServer({ name: "bunbun-board", version: "1.0.0" });
 
@@ -94,9 +107,84 @@ function tool(name, config, handler) {
   });
 }
 
-// ---------- tools ----------
+const namespaceArg = z
+  .string()
+  .optional()
+  .describe(`Board namespace (default "${DEFAULT_NS}"); see list_namespaces`);
+
+// A tool that works on one board: adds the namespace argument and passes the
+// board's store (and namespace) to the handler.
+function boardTool(name, config, handler) {
+  tool(name, { ...config, inputSchema: { ...config.inputSchema, namespace: namespaceArg } }, (args) => {
+    const ns = getNamespace(args.namespace?.trim() || DEFAULT_NS);
+    return handler(args, ns.store, ns);
+  });
+}
+
+// ---------- namespace tools ----------
 
 tool(
+  "list_namespaces",
+  {
+    title: "List namespaces",
+    description:
+      "List the board namespaces (one board per project) and the file each is stored in. Marks the one board tools use when no namespace is given.",
+    inputSchema: {},
+  },
+  () => {
+    const out = listNamespaces().map(({ name, file }) => {
+      let summary;
+      try {
+        const board = getNamespace(name).store.readBoard();
+        const cards = board.containers.reduce((n, c) => n + c.cards.length, 0);
+        summary = `${board.containers.length} columns, ${cards} cards`;
+      } catch (err) {
+        summary = `unreadable: ${err.message}`;
+      }
+      return `- ${name}${name === DEFAULT_NS ? " (default for tools)" : ""}: ${summary}\n    ${file}`;
+    });
+    return out.join("\n");
+  }
+);
+
+tool(
+  "create_namespace",
+  {
+    title: "Create namespace",
+    description:
+      "Create a board namespace, e.g. one per project. Its board starts with the default columns. Give path to keep the board file somewhere specific, such as inside the project's repo; an existing board file there is adopted as is.",
+    inputSchema: {
+      name: z.string().describe(`Namespace name: ${NAME_RULES}`),
+      path: z
+        .string()
+        .optional()
+        .describe("Absolute path of the board's .json file (default: the bunbun data folder)"),
+    },
+  },
+  ({ name, path }) => {
+    const created = createNamespace(name, path);
+    const verb = created.existed ? "Adopted" : "Created";
+    return `${verb} namespace "${created.name}" with board file ${created.file}. In the browser it's at /#/${created.name}.`;
+  }
+);
+
+tool(
+  "remove_namespace",
+  {
+    title: "Remove namespace",
+    description:
+      "Unregister a namespace. Its board file stays on disk and can be adopted again with create_namespace and the same path.",
+    inputSchema: { name: z.string() },
+  },
+  ({ name }) => {
+    const removed = removeNamespace(name.trim());
+    return `Removed namespace "${removed.name}". Its board file is still at ${removed.file}.`;
+  }
+);
+
+// ---------- board tools ----------
+
+boardTool(
   "list_board",
   {
     title: "List board",
@@ -107,10 +195,10 @@ tool(
       include_notes: z.boolean().optional().describe("Also print each card's Markdown notes"),
     },
   },
-  ({ column, include_notes }) => {
-    const board = readBoard();
+  ({ column, include_notes }, store, ns) => {
+    const board = store.readBoard();
     const columns = column ? [findColumn(board.containers, column)] : board.containers;
-    const out = [`Board v${board.version}, updated ${board.updatedAt ?? "never"}`];
+    const out = [`Board "${ns.name}" v${board.version}, updated ${board.updatedAt ?? "never"}`];
     for (const c of columns) {
       out.push("", `## ${c.title || "(untitled column)"} (${c.cards.length})  id: ${c.id.slice(0, 8)}`);
       for (const card of c.cards) {
@@ -123,16 +211,16 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "search_cards",
   {
     title: "Search cards",
     description: "Find cards whose title or notes contain the text (case-insensitive).",
     inputSchema: { query: z.string().min(1) },
   },
-  ({ query }) => {
+  ({ query }, store) => {
     const q = query.toLowerCase();
-    const hits = readBoard().containers.flatMap((c) =>
+    const hits = store.readBoard().containers.flatMap((c) =>
       c.cards
         .filter((card) => card.title.toLowerCase().includes(q) || card.message.toLowerCase().includes(q))
         .map((card) => `${cardLine(card)}  in "${c.title}"`)
@@ -141,20 +229,20 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "get_card",
   {
     title: "Get card",
     description: "Show one card in full: title, column, colour and Markdown notes.",
     inputSchema: { card: z.string().describe("Card id, id prefix (4+ chars) or exact title") },
   },
-  ({ card }) => {
-    const hit = findCard(readBoard().containers, card);
+  ({ card }, store) => {
+    const hit = findCard(store.readBoard().containers, card);
     return cardDetail(hit.card, hit.column);
   }
 );
 
-tool(
+boardTool(
   "create_card",
   {
     title: "Create card",
@@ -168,8 +256,8 @@ tool(
       position: position.optional(),
     },
   },
-  ({ column, title, notes, color, position }) => {
-    const { result } = updateBoard((containers) => {
+  ({ column, title, notes, color, position }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const col = findColumn(containers, column);
       const card = {
         id: crypto.randomUUID(),
@@ -186,7 +274,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "update_card",
   {
     title: "Update card",
@@ -199,10 +287,10 @@ tool(
       color: colorEnum.optional(),
     },
   },
-  ({ card, title, notes, color }) => {
+  ({ card, title, notes, color }, store) => {
     if (title === undefined && notes === undefined && color === undefined)
       throw new Error("Nothing to change: give title, notes or color.");
-    const { result } = updateBoard((containers) => {
+    const { result } = store.updateBoard((containers) => {
       const hit = findCard(containers, card);
       if (title !== undefined) hit.card.title = title;
       if (notes !== undefined) hit.card.message = notes;
@@ -213,7 +301,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "move_card",
   {
     title: "Move card",
@@ -224,8 +312,8 @@ tool(
       position: position.optional(),
     },
   },
-  ({ card, column, position }) => {
-    const { result } = updateBoard((containers) => {
+  ({ card, column, position }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const hit = findCard(containers, card);
       const dest = findColumn(containers, column);
       hit.column.cards = hit.column.cards.filter((c) => c.id !== hit.card.id);
@@ -236,7 +324,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "delete_card",
   {
     title: "Delete card",
@@ -244,8 +332,8 @@ tool(
     inputSchema: { card: z.string().describe("Card id, id prefix (4+ chars) or exact title") },
     annotations: { destructiveHint: true },
   },
-  ({ card }) => {
-    const { result } = updateBoard((containers) => {
+  ({ card }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const hit = findCard(containers, card);
       hit.column.cards = hit.column.cards.filter((c) => c.id !== hit.card.id);
       return `Deleted ${shortId(hit.card)} "${hit.card.title}" from "${hit.column.title}".`;
@@ -254,7 +342,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "create_column",
   {
     title: "Create column",
@@ -264,8 +352,8 @@ tool(
       index: z.number().int().min(0).optional().describe("0-based position; default is last"),
     },
   },
-  ({ title, index }) => {
-    const { result } = updateBoard((containers) => {
+  ({ title, index }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const col = { id: crypto.randomUUID(), title, cards: [] };
       containers.splice(index ?? containers.length, 0, col);
       return `Created column "${title}" (${col.id.slice(0, 8)}).`;
@@ -274,7 +362,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "update_column",
   {
     title: "Update column",
@@ -285,8 +373,8 @@ tool(
       index: z.number().int().min(0).optional().describe("New 0-based position"),
     },
   },
-  ({ column, title, index }) => {
-    const { result } = updateBoard((containers) => {
+  ({ column, title, index }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const col = findColumn(containers, column);
       if (title !== undefined) col.title = title;
       if (index !== undefined) {
@@ -299,7 +387,7 @@ tool(
   }
 );
 
-tool(
+boardTool(
   "delete_column",
   {
     title: "Delete column",
@@ -310,8 +398,8 @@ tool(
     },
     annotations: { destructiveHint: true },
   },
-  ({ column, force }) => {
-    const { result } = updateBoard((containers) => {
+  ({ column, force }, store) => {
+    const { result } = store.updateBoard((containers) => {
       const col = findColumn(containers, column);
       if (col.cards.length && !force)
         throw new Error(`"${col.title}" still has ${col.cards.length} cards; move them or pass force: true.`);
@@ -323,4 +411,4 @@ tool(
 );
 
 await server.connect(new StdioServerTransport());
-console.error(`[bunbun-mcp] board file: ${DATA_FILE}`);
+console.error(`[bunbun-mcp] default namespace: ${DEFAULT_NS}`);

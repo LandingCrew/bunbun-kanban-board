@@ -1,21 +1,15 @@
 // File-backed board store, shared by the web server and the MCP server.
 //
-// The board lives in one JSON file: { version, updatedAt, containers }.
+// A board lives in one JSON file: { version, updatedAt, containers }.
 // Every write goes through a lock file and an atomic rename, and bumps
 // `version`, so the browser and the MCP server can edit the same board
-// without clobbering each other.
+// without clobbering each other. Which file a namespace uses is decided by
+// server/namespaces.js; this module works on any board file.
 
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { fileURLToPath } from "node:url";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-export const DATA_FILE = path.resolve(
-  process.env.BUNBUN_DATA || path.join(repoRoot, "data", "board.json")
-);
-const LOCK_FILE = DATA_FILE + ".lock";
 const STALE_LOCK_MS = 10_000;
 
 export const COLORS = {
@@ -62,7 +56,7 @@ function processAlive(pid) {
   }
 }
 
-// Reads the lock as { pid, mtimeMs }, or null if it's gone.
+// Reads a lock as { pid, mtimeMs }, or null if it's gone.
 function readLock(file) {
   try {
     const { mtimeMs } = fs.statSync(file);
@@ -79,17 +73,17 @@ const isStale = (lock) =>
 
 // Removes a stale lock. Renaming first means only one waiter can take it, and if what
 // got renamed turns out to be a newer, live lock, it's put back.
-function breakLock(seen) {
-  const moved = `${LOCK_FILE}.${process.pid}.${Date.now()}.stale`;
+function breakLock(lockFile, seen) {
+  const moved = `${lockFile}.${process.pid}.${Date.now()}.stale`;
   try {
-    fs.renameSync(LOCK_FILE, moved);
+    fs.renameSync(lockFile, moved);
   } catch {
     return; // someone else already broke it
   }
   const taken = readLock(moved);
   if (taken && (taken.pid !== seen.pid || taken.mtimeMs !== seen.mtimeMs) && !isStale(taken)) {
     try {
-      fs.linkSync(moved, LOCK_FILE); // fails if a new lock exists, which is fine
+      fs.linkSync(moved, lockFile); // fails if a new lock exists, which is fine
     } catch {
       // ignore
     }
@@ -97,122 +91,82 @@ function breakLock(seen) {
   fs.rmSync(moved, { force: true });
 }
 
-function acquireLock() {
-  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+function acquireLock(lockFile) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   // Longer than STALE_LOCK_MS, so a waiter always outlives a hung holder.
   const deadline = Date.now() + STALE_LOCK_MS + 2000;
   for (;;) {
     try {
-      const fd = fs.openSync(LOCK_FILE, "wx");
+      const fd = fs.openSync(lockFile, "wx");
       fs.writeSync(fd, String(process.pid));
       fs.closeSync(fd);
       return;
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
-      const lock = readLock(LOCK_FILE);
+      const lock = readLock(lockFile);
       if (!lock) continue; // released between open and read
       // A just-created lock may not have its pid written yet; give it a moment.
       if (isStale(lock) && (lock.pid > 0 || Date.now() - lock.mtimeMs > 1000)) {
-        breakLock(lock);
+        breakLock(lockFile, lock);
         continue;
       }
-      if (Date.now() > deadline) throw new Error(`Board is locked: ${LOCK_FILE}`);
+      if (Date.now() > deadline) throw new Error(`Board is locked: ${lockFile}`);
       sleepSync(20);
     }
   }
 }
 
-function releaseLock() {
+function releaseLock(lockFile) {
   // Don't remove a lock another process took after judging ours stale.
-  const lock = readLock(LOCK_FILE);
-  if (lock && lock.pid === process.pid) fs.rmSync(LOCK_FILE, { force: true });
+  const lock = readLock(lockFile);
+  if (lock && lock.pid === process.pid) fs.rmSync(lockFile, { force: true });
 }
 
-function readUnlocked() {
-  let raw;
+/** Runs `fn` while holding `<file>.lock`, shared by every process using the file. */
+export function withFileLock(file, fn) {
+  const lockFile = file + ".lock";
+  acquireLock(lockFile);
   try {
-    raw = withRetry(() => fs.readFileSync(DATA_FILE, "utf8"));
+    return fn();
+  } finally {
+    releaseLock(lockFile);
+  }
+}
+
+/** Replaces `file` with `text` atomically. */
+export function writeFileAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text);
+  withRetry(() => fs.renameSync(tmp, file));
+}
+
+/** Reads `file`, or returns null if it doesn't exist. */
+export function readFileIfExists(file) {
+  try {
+    return withRetry(() => fs.readFileSync(file, "utf8"));
   } catch (err) {
     if (err.code === "ENOENT") return null;
     throw err;
   }
+}
+
+/** Parses board file contents. Throws if the text isn't a board. */
+export function parseBoard(raw) {
   const board = JSON.parse(raw);
   // Accept a bare containers array (the old Export format) as version 0.
   if (Array.isArray(board)) return { version: 0, updatedAt: null, containers: board };
-  return board;
-}
-
-function writeUnlocked(board) {
-  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-  const tmp = `${DATA_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(board, null, 2));
-  withRetry(() => fs.renameSync(tmp, DATA_FILE));
-}
-
-function withLock(fn) {
-  acquireLock();
-  try {
-    return fn();
-  } finally {
-    releaseLock();
+  if (!board || !Array.isArray(board.containers) || !Number.isInteger(board.version)) {
+    throw new Error("not a bunbun board file");
   }
-}
-
-/** Read the board, creating it with the default columns if the file does not exist. */
-export function readBoard() {
-  const board = readUnlocked();
-  if (board) return board;
-  return withLock(() => {
-    const existing = readUnlocked();
-    if (existing) return existing;
-    const fresh = { version: 1, updatedAt: new Date().toISOString(), containers: seedContainers() };
-    writeUnlocked(fresh);
-    return fresh;
-  });
-}
-
-/**
- * Replace the whole board (used by the browser).
- * Returns { ok: true, board } or { ok: false, board } when baseVersion is stale.
- */
-export function replaceBoard(containers, baseVersion) {
-  return withLock(() => {
-    const current = readUnlocked() || { version: 0, containers: [] };
-    if (baseVersion != null && baseVersion !== current.version) {
-      return { ok: false, board: current };
-    }
-    const board = {
-      version: current.version + 1,
-      updatedAt: new Date().toISOString(),
-      containers: normalize(containers),
-    };
-    writeUnlocked(board);
-    return { ok: true, board };
-  });
-}
-
-/**
- * Read-modify-write the board (used by the MCP server).
- * `fn(containers)` mutates the array in place and may return a result value.
- */
-export function updateBoard(fn) {
-  return withLock(() => {
-    const current = readUnlocked() || { version: 0, containers: seedContainers() };
-    const containers = structuredClone(current.containers);
-    const result = fn(containers);
-    const board = {
-      version: current.version + 1,
-      updatedAt: new Date().toISOString(),
-      containers: normalize(containers),
-    };
-    writeUnlocked(board);
-    return { board, result };
-  });
+  return board;
 }
 
 // Keep each card's containerId consistent with the column it sits in.
 function normalize(containers) {
-  if (!Array.isArray(containers)) throw new Error("containers must be an array");
+  if (!Array.isArray(containers)) {
+    throw Object.assign(new Error("containers must be an array"), { status: 400 });
+  }
   for (const c of containers) {
     c.cards = Array.isArray(c.cards) ? c.cards : [];
     for (const card of c.cards) {
@@ -223,21 +177,90 @@ function normalize(containers) {
   return containers;
 }
 
-/** Calls `onChange(board)` whenever the file changes on disk, from any process. */
-export function watchBoard(onChange) {
-  let lastVersion = null;
-  const check = () => {
-    try {
+/** The store for one board file. */
+export function createStore(file) {
+  file = path.resolve(file);
+
+  function readUnlocked() {
+    const raw = readFileIfExists(file);
+    return raw === null ? null : parseBoard(raw);
+  }
+
+  const writeUnlocked = (board) => writeFileAtomic(file, JSON.stringify(board, null, 2));
+  const withLock = (fn) => withFileLock(file, fn);
+
+  return {
+    file,
+
+    /** Read the board, creating it with the default columns if the file does not exist. */
+    readBoard() {
       const board = readUnlocked();
-      if (board && board.version !== lastVersion) {
-        lastVersion = board.version;
-        onChange(board);
-      }
-    } catch {
-      // half-written or locked; the next poll will catch it
-    }
+      if (board) return board;
+      return withLock(() => {
+        const existing = readUnlocked();
+        if (existing) return existing;
+        const fresh = { version: 1, updatedAt: new Date().toISOString(), containers: seedContainers() };
+        writeUnlocked(fresh);
+        return fresh;
+      });
+    },
+
+    /**
+     * Replace the whole board (used by the browser).
+     * Returns { ok: true, board } or { ok: false, board } when baseVersion is stale.
+     */
+    replaceBoard(containers, baseVersion) {
+      return withLock(() => {
+        const current = readUnlocked() || { version: 0, containers: [] };
+        if (baseVersion != null && baseVersion !== current.version) {
+          return { ok: false, board: current };
+        }
+        const board = {
+          version: current.version + 1,
+          updatedAt: new Date().toISOString(),
+          containers: normalize(containers),
+        };
+        writeUnlocked(board);
+        return { ok: true, board };
+      });
+    },
+
+    /**
+     * Read-modify-write the board (used by the MCP server).
+     * `fn(containers)` mutates the array in place and may return a result value.
+     */
+    updateBoard(fn) {
+      return withLock(() => {
+        const current = readUnlocked() || { version: 0, containers: seedContainers() };
+        const containers = structuredClone(current.containers);
+        const result = fn(containers);
+        const board = {
+          version: current.version + 1,
+          updatedAt: new Date().toISOString(),
+          containers: normalize(containers),
+        };
+        writeUnlocked(board);
+        return { board, result };
+      });
+    },
+
+    /** Calls `onChange(board)` whenever the file changes on disk, from any process. */
+    watchBoard(onChange) {
+      let lastVersion = null;
+      const check = () => {
+        try {
+          const board = readUnlocked();
+          if (board && board.version !== lastVersion) {
+            lastVersion = board.version;
+            onChange(board);
+          }
+        } catch {
+          // half-written or locked; the next poll will catch it
+        }
+      };
+      check();
+      fs.watchFile(file, { interval: 250 }, check);
+      return () => fs.unwatchFile(file, check);
+    },
   };
-  check();
-  fs.watchFile(DATA_FILE, { interval: 250 }, check);
-  return () => fs.unwatchFile(DATA_FILE, check);
 }

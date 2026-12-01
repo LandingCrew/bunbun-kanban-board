@@ -1,9 +1,10 @@
-// Board server tests: HTTP hardening, live-reload events and the lock file.
+// Board server tests: HTTP hardening, namespaces, live-reload events and the lock file.
 // Run with `npm test` (or `node tests/server.test.mjs` after `npm run build`).
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { repo, sleep, tempDir, check, finish, fail, startServer } from "./helpers.mjs";
+import { pathToFileURL } from "node:url";
+import { repo, sleep, tempDir, check, finish, fail, startServer, filesUnder } from "./helpers.mjs";
 
 const PORT = 4399;
 const work = tempDir("bunbun-server-test-");
@@ -62,8 +63,92 @@ try {
   check("same-origin write accepted", r.status === 200, r.status);
   r = await put(board.version, null);
   check("stale baseVersion answers 409", r.status === 409, r.status);
+  r = await request("PUT", "/api/board", { body: "{nope" });
+  check("invalid JSON body answers 400", r.status === 400, r.status);
+
+  // ---- namespaces ----
+  const json = (method, p, body) =>
+    request(method, p, { headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  r = await json("GET", "/api/namespaces");
+  const listed = JSON.parse(r.body).namespaces;
+  check("default namespace listed", listed.length === 1 && listed[0].name === "default" && listed[0].file === data, r.body);
+
+  r = await json("POST", "/api/namespaces", { name: "alpha" });
+  const alphaFile = path.join(work, "boards", "alpha.json");
+  check("create namespace in the data folder", r.status === 201 && fs.existsSync(alphaFile), `${r.status} ${r.body}`);
+  r = await json("POST", "/api/namespaces", { name: "alpha" });
+  check("duplicate namespace answers 409", r.status === 409, r.status);
+  r = await json("POST", "/api/namespaces", { name: "Bad Name" });
+  check("invalid name answers 400", r.status === 400, r.status);
+  r = await json("POST", "/api/namespaces", { name: "rel", path: "relative/board.json" });
+  check("relative path answers 400", r.status === 400, r.status);
+  r = await json("POST", "/api/namespaces", { name: "txt", path: path.join(work, "board.txt") });
+  check("non-.json path answers 400", r.status === 400, r.status);
+
+  const customFile = path.join(work, "elsewhere", "project", "board.json");
+  r = await json("POST", "/api/namespaces", { name: "custom", path: customFile });
+  check("create namespace at a given path", r.status === 201 && fs.existsSync(customFile), `${r.status} ${r.body}`);
+  r = await json("POST", "/api/namespaces", { name: "custom2", path: customFile });
+  check("a file can't belong to two namespaces", r.status === 409, r.status);
+
+  const notBoard = path.join(work, "not-a-board.json");
+  fs.writeFileSync(notBoard, JSON.stringify({ hello: "world" }));
+  r = await json("POST", "/api/namespaces", { name: "nb", path: notBoard });
+  check("existing non-board file refused", r.status === 400 && fs.readFileSync(notBoard, "utf8").includes("hello"), r.status);
+
+  const existing = path.join(work, "existing.json");
+  fs.writeFileSync(existing, JSON.stringify({ version: 7, updatedAt: null, containers: [{ id: "c1", title: "Kept", cards: [] }] }));
+  r = await json("POST", "/api/namespaces", { name: "adopted", path: existing });
+  const adopted = JSON.parse((await json("GET", "/api/ns/adopted/board")).body);
+  check("existing board file adopted as is", r.status === 201 && adopted.version === 7 && adopted.containers[0].title === "Kept", JSON.stringify(adopted));
+
+  // Boards are separate.
+  const alphaBoard = JSON.parse((await json("GET", "/api/ns/alpha/board")).body);
+  r = await json("PUT", "/api/ns/alpha/board", {
+    baseVersion: alphaBoard.version,
+    containers: [{ id: "a1", title: "Alpha only", cards: [] }],
+  });
+  const defaultAfter = (await json("GET", "/api/board")).body;
+  check("writes go to their own namespace", r.status === 200 && !defaultAfter.includes("Alpha only") && fs.readFileSync(alphaFile, "utf8").includes("Alpha only"), r.status);
+  check("/api/ns/default is /api/board", (await json("GET", "/api/ns/default/board")).body === defaultAfter);
+  r = await json("GET", "/api/ns/nope/board");
+  check("unknown namespace answers 404", r.status === 404, r.status);
+  r = await json("GET", "/api/ns/%E0%A4%A/board");
+  check("bad escape in namespace answers 400", r.status === 400, r.status);
+
+  // Events are per namespace.
+  const { createStore } = await import(pathToFileURL(path.join(repo, "server/store.js")));
+  const alphaEvents = [];
+  const alphaSse = http.get({ host: "127.0.0.1", port: PORT, path: "/api/ns/alpha/events" }, (res) =>
+    res.on("data", (d) => alphaEvents.push(String(d)))
+  );
+  await sleep(400);
+  const before = alphaEvents.length;
+  createStore(data).updateBoard((cs) => cs.push({ id: "d-only", title: "default only", cards: [] }));
+  await sleep(800);
+  const afterDefaultWrite = alphaEvents.length;
+  createStore(alphaFile).updateBoard((cs) => cs.push({ id: "a2", title: "external alpha", cards: [] }));
+  await sleep(800);
+  alphaSse.destroy();
+  check("namespace events ignore other boards", afterDefaultWrite === before, JSON.stringify(alphaEvents));
+  check("namespace events see outside writes", alphaEvents.length > afterDefaultWrite, JSON.stringify(alphaEvents));
+
+  const registry = JSON.parse(fs.readFileSync(path.join(work, "namespaces.json"), "utf8")).namespaces;
+  check(
+    "registry stores data-folder paths relatively and others absolutely",
+    registry.alpha.path === "boards/alpha.json" && registry.custom.path === customFile && registry.adopted.path === existing,
+    JSON.stringify(registry)
+  );
+
+  r = await json("DELETE", "/api/namespaces/alpha");
+  check("remove namespace keeps its file", r.status === 200 && fs.existsSync(alphaFile), r.status);
+  r = await json("GET", "/api/ns/alpha/board");
+  check("removed namespace answers 404", r.status === 404, r.status);
+  r = await json("DELETE", "/api/namespaces/default");
+  check("default namespace can't be removed", r.status === 400, r.status);
 
   // Live-reload events, including when the version goes down (file replaced).
+  // (The default board changed above; the tests below write it from scratch.)
   const events = [];
   const sse = http.get({ host: "127.0.0.1", port: PORT, path: "/api/events" }, (res) =>
     res.on("data", (d) => events.push(String(d)))
@@ -90,7 +175,7 @@ try {
   fs.rmSync(data + ".lock", { force: true });
 
   await server.stop();
-  const leftovers = fs.readdirSync(work).filter((f) => f !== "board.json");
+  const leftovers = filesUnder(work).filter((f) => /.(lock|tmp|stale)$/.test(f));
   check("no stray lock or temp files", leftovers.length === 0, leftovers.join(","));
 } catch (err) {
   fail(err);
