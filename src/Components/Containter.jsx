@@ -6,7 +6,7 @@ import {
 } from "@phosphor-icons/react";
 import { useGlobalContext } from "../GlobalContext";
 import Menu from "../Modals/Menu";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { TYPES } from "../Classes/Types";
 
@@ -20,6 +20,11 @@ export default function Container({ container }) {
   const { addCard, editContainerTitle, deleteContainer, moveCard } =
     useGlobalContext();
   const [coords, setCoords] = useState(null);
+
+  // Follow renames that arrive from the server while the title isn't being edited.
+  useEffect(() => {
+    if (!isEditable) setTitleInput(container.title);
+  }, [container.title]);
   const [parent] = useAutoAnimate();
   const [cards, setCards] = useState(container.cards);
 

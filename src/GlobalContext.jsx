@@ -1,9 +1,12 @@
-import React, { useState, useContext, useEffect } from "react";
+import React, { useState, useContext, useEffect, useRef } from "react";
 import { CardClass } from "./Classes/Classes";
 import { ContainerClass } from "./Classes/Classes";
 import { DIRECTIONS } from "./Classes/Directions";
 import { COLORS } from "./Classes/Colors";
-import { defaultData } from "./assets/DefaultData";
+
+// Identifies this tab, so the server's change events for our own saves can be ignored.
+const CLIENT_ID = crypto.randomUUID();
+const SAVE_DELAY_MS = 300;
 
 export function replaceCharacter(string, index, replacement) {
   return (
@@ -17,24 +20,99 @@ const GlobalContext = React.createContext({});
 export const useGlobalContext = () => useContext(GlobalContext);
 
 export const GlobalContextProvider = ({ children }) => {
-  const [containers, setContainers] = useState(() => {
-    const storedValue = localStorage.getItem("userData");
-    return storedValue ? JSON.parse(storedValue) : defaultData;
-  });
+  // The board lives on the server (data/board.json); null until the first load.
+  const [containers, setContainers] = useState(null);
+  const [online, setOnline] = useState(true);
+  const [notice, setNotice] = useState(null);
 
-  useEffect(() => {
-    saveData();
-  }, [containers]);
+  const containersRef = useRef(null);
+  containersRef.current = containers;
+  const versionRef = useRef(null); // server version our state is based on
+  const syncedJsonRef = useRef(null); // the server's containers at that version, as JSON
+  const saveTimerRef = useRef(null);
+  const savingRef = useRef(false);
 
-  function saveData() {
-    localStorage.setItem("userData", JSON.stringify(containers));
+  const hasLocalChanges = () =>
+    containersRef.current !== null &&
+    JSON.stringify(containersRef.current) !== syncedJsonRef.current;
+
+  function adopt(board) {
+    versionRef.current = board.version;
+    syncedJsonRef.current = JSON.stringify(board.containers);
+    setContainers(board.containers);
   }
 
+  async function fetchBoard() {
+    const res = await fetch("/api/board", { cache: "no-store" });
+    if (!res.ok) throw new Error(`GET /api/board: ${res.status}`);
+    adopt(await res.json());
+    setOnline(true);
+  }
+
+  function scheduleSave(delay = SAVE_DELAY_MS) {
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(save, delay);
+  }
+
+  async function save() {
+    if (savingRef.current) return scheduleSave(100);
+    if (!hasLocalChanges()) return;
+    const snapshot = containersRef.current;
+    const json = JSON.stringify(snapshot);
+    savingRef.current = true;
+    try {
+      const res = await fetch("/api/board", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Client-Id": CLIENT_ID },
+        body: JSON.stringify({ baseVersion: versionRef.current, containers: snapshot }),
+      });
+      if (res.status === 409) {
+        // Someone else (another tab, the MCP server) saved first. Take theirs.
+        adopt(await res.json());
+        setNotice("The board changed elsewhere at the same moment, so your last edit was replaced by the latest version.");
+      } else if (!res.ok) {
+        throw new Error(`PUT /api/board: ${res.status}`);
+      } else {
+        versionRef.current = (await res.json()).version;
+        syncedJsonRef.current = json;
+      }
+      setOnline(true);
+    } catch (err) {
+      console.error(err);
+      setOnline(false);
+      scheduleSave(2000);
+    } finally {
+      savingRef.current = false;
+    }
+  }
+
+  // Initial load, then live updates pushed by the server.
+  useEffect(() => {
+    fetchBoard().catch(() => setOnline(false));
+    const events = new EventSource("/api/events");
+    events.onmessage = (e) => {
+      const { version, origin } = JSON.parse(e.data);
+      if (origin === CLIENT_ID || version === versionRef.current) return;
+      // With unsaved local edits, let the pending save resolve the conflict.
+      if (hasLocalChanges()) return;
+      fetchBoard().catch(() => setOnline(false));
+    };
+    events.onopen = () => setOnline(true);
+    events.onerror = () => setOnline(false);
+    return () => {
+      events.close();
+      clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
+  // Save any local change, debounced.
+  useEffect(() => {
+    if (containers !== null && hasLocalChanges()) scheduleSave();
+  }, [containers]);
+
   function loadData(rawData) {
-    const newData = JSON.parse(rawData);
-    console.log(newData);
-    localStorage.setItem("userData", rawData);
-    setContainers(newData);
+    const parsed = JSON.parse(rawData);
+    setContainers(Array.isArray(parsed) ? parsed : parsed.containers);
   }
 
   function addContainer() {
@@ -98,63 +176,26 @@ export const GlobalContextProvider = ({ children }) => {
     }
   }
 
+  // Moves keep the card's id, so tickets can be referred to by id over time.
   function moveCard(cardId, newContainer, cardBelowId) {
     const card = getCardById(cardId);
-    const prevContainers = [...containers];
-    const oldContainerIndex = prevContainers.findIndex(
-      (container) => container.id === card.containerId
-    );
-    const newContainerIndex = prevContainers.findIndex(
-      (container) => container.id === newContainer.id
-    );
+    if (!card || cardId === cardBelowId) return;
 
-    if (oldContainerIndex !== -1 && newContainerIndex !== -1) {
-      // Add to a new container
-      if (cardBelowId) {
-        const cardBelowIndex = prevContainers[
-          newContainerIndex
-        ].cards.findIndex((card) => card.id === cardBelowId);
-        prevContainers[newContainerIndex] = {
-          ...prevContainers[newContainerIndex],
-          cards: [
-            ...prevContainers[newContainerIndex].cards.slice(0, cardBelowIndex),
-            new CardClass(
-              card.title,
-              card.message,
-              newContainer.id,
-              card.images,
-              card.color
-            ),
-            ...prevContainers[newContainerIndex].cards.slice(cardBelowIndex),
-          ],
-        };
-      } else {
-        prevContainers[newContainerIndex] = {
-          ...prevContainers[newContainerIndex],
-          cards: [
-            ...prevContainers[newContainerIndex].cards,
-            new CardClass(
-              card.title,
-              card.message,
-              newContainer.id,
-              card.images,
-              card.color
-            ),
-          ],
-        };
-      }
+    const next = containers.map((c) => ({
+      ...c,
+      cards: c.cards.filter((item) => item.id !== card.id),
+    }));
+    const target = next.find((c) => c.id === newContainer.id);
+    if (!target) return;
 
-      // Remove from the old one
-      prevContainers[oldContainerIndex] = {
-        ...prevContainers[oldContainerIndex],
-        cards: [
-          ...prevContainers[oldContainerIndex].cards.filter(
-            (item) => item.id !== card.id
-          ),
-        ],
-      };
-    }
-    setContainers(prevContainers);
+    const moved = { ...card, containerId: target.id };
+    const belowIndex = cardBelowId
+      ? target.cards.findIndex((item) => item.id === cardBelowId)
+      : -1;
+    if (belowIndex >= 0) target.cards.splice(belowIndex, 0, moved);
+    else target.cards.push(moved);
+
+    setContainers(next);
   }
 
   function moveContainer(container, direction) {
@@ -303,7 +344,27 @@ export const GlobalContextProvider = ({ children }) => {
         loadData,
       }}
     >
-      {children}
+      {containers === null ? (
+        <div className="h-screen flex items-center justify-center text-white">
+          {online ? "Loading board…" : "Can't reach the board server. Is it running?"}
+        </div>
+      ) : (
+        children
+      )}
+      {containers !== null && !online && (
+        <div className="fixed bottom-4 left-4 z-50 px-3 py-2 rounded-md bg-rose-900 text-white shadow-lg">
+          Board server unreachable. Changes will save when it is back.
+        </div>
+      )}
+      {notice && (
+        <button
+          className="fixed bottom-4 right-4 z-50 max-w-md px-3 py-2 rounded-md bg-gray-700 text-white text-left shadow-lg"
+          onClick={() => setNotice(null)}
+          title="Dismiss"
+        >
+          {notice}
+        </button>
+      )}
     </GlobalContext.Provider>
   );
 };

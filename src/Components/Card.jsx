@@ -1,5 +1,5 @@
 import { DotsThreeVertical } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Menu from "../Modals/Menu";
 import { TYPES } from "../Classes/Types";
 import { useGlobalContext } from "../GlobalContext";
@@ -21,6 +21,14 @@ export default function Card({ card }) {
   const { editCardTitle, addCard, deleteCard, editCardMessage } =
     useGlobalContext();
   const [messageInput, setMessageInput] = useState(card.message);
+
+  // Follow changes that arrive from the server while this card isn't being edited.
+  useEffect(() => {
+    if (!isEditable) setTitleInput(card.title);
+  }, [card.title]);
+  useEffect(() => {
+    setMessageInput(card.message);
+  }, [card.message]);
 
   const getCoords = () => {
     const buttonElement = document.getElementById(card.id);

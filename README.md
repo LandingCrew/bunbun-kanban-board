@@ -52,3 +52,48 @@ I needed a simple but powerful kanban board with local storage for my work. All 
 ---
 
 💻❤🍲 by **Laura** + **Patrik**
+
+---
+
+## Fork: file backend, live reload and MCP
+
+This fork keeps the board in a JSON file on disk instead of the browser's local storage,
+so other tools (and Claude, through MCP) can read and change it. Open browser tabs refresh
+by themselves when the file changes.
+
+### Run it
+
+```sh
+npm install
+npm run dev     # Vite dev server with the board API, http://localhost:5173
+# or
+npm start       # build, then serve dist/ + API, http://127.0.0.1:4310
+```
+
+The board lives in `data/board.json` (git-ignored). Set `BUNBUN_DATA` to use another file;
+`PORT` / `HOST` change where `npm start` listens.
+
+### How syncing works
+
+- `GET /api/board` returns `{ version, updatedAt, containers }`.
+- `PUT /api/board` with `{ baseVersion, containers }` saves the whole board. If someone saved
+  in between, it answers `409` with the current board; the page adopts it and says so.
+- `GET /api/events` is a server-sent event stream with `{ version, origin }` on every change.
+  The server watches the file, so edits from any process (the MCP server, a text editor)
+  reach open tabs within about a quarter of a second.
+- Every write takes a lock file and replaces the file atomically.
+- Moving a card keeps its id (upstream gave moved cards a new one).
+
+### MCP server
+
+`mcp/server.js` is a stdio MCP server that edits the same file. It doesn't need the web
+server running. Register it with Claude Code:
+
+```sh
+claude mcp add bunbun --scope user -- node D:/bunbun-kanban-board/mcp/server.js
+```
+
+Tools: `list_board`, `search_cards`, `get_card`, `create_card`, `update_card`, `move_card`,
+`delete_card`, `create_column`, `update_column`, `delete_column`. Cards are referred to by
+id, an id prefix of 4+ characters (as `list_board` prints them), or exact title; columns by
+title or id. Colours are `default`, `red` and `blue`.

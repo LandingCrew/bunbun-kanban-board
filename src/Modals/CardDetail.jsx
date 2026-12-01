@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   ArrowCounterClockwise,
   CheckFat,
@@ -20,6 +20,14 @@ export default function CardDetail({ isOpen, close, card }) {
   });
   const [messageInput, setMessageInput] = useState(card.message);
   const [titleInput, setTitleInput] = useState(card.title);
+
+  // Follow changes that arrive from the server, unless the user is mid-edit.
+  useEffect(() => {
+    if (!isEditable) setMessageInput(card.message);
+  }, [card.message]);
+  useEffect(() => {
+    if (!isEditable) setTitleInput(card.title);
+  }, [card.title]);
   const { editCardMessage, editCardTitle } = useGlobalContext();
 
   const saveMessage = (msg) => {

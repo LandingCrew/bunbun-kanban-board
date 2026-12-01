@@ -4,10 +4,10 @@ import ReactDom from "react-dom";
 import { useGlobalContext } from "../GlobalContext";
 
 export default function Settings({ close, isOpen, coords }) {
-  const { loadData } = useGlobalContext();
+  const { loadData, containers } = useGlobalContext();
 
   function exportData() {
-    const data = localStorage.getItem("userData");
+    const data = JSON.stringify(containers);
     const date = new Date();
     const fileName = `kanbanData-${date.getDate()}-${
       date.getMonth() + 1
@@ -55,7 +55,7 @@ export default function Settings({ close, isOpen, coords }) {
           id="file-upload"
           className="flex items-center p-1 m-1 w-full text-white hover:bg-gray-700 rounded-md hover:text-violet-400 transition-all duration-100 hover:cursor-pointer"
         >
-          <input type="file" accept=".txt" onChange={(e) => importData(e)} />
+          <input type="file" accept=".txt,.json" onChange={(e) => importData(e)} />
           <DownloadSimple size={23} className="pr-1" />
           Import
         </label>
