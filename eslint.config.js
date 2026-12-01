@@ -44,4 +44,15 @@ export default [
     languageOptions: { globals: globals.node, ecmaVersion: "latest", sourceType: "module" },
     rules: js.configs.recommended.rules,
   },
+
+  // Tests run in Node, but the callbacks passed to page.evaluate run in the browser.
+  {
+    files: ["tests/**/*.mjs"],
+    languageOptions: {
+      globals: { ...globals.node, ...globals.browser },
+      ecmaVersion: "latest",
+      sourceType: "module",
+    },
+    rules: js.configs.recommended.rules,
+  },
 ];

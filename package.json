@@ -10,7 +10,8 @@
     "serve": "node server/index.js",
     "mcp": "node mcp/server.js",
     "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "npm run build && node tests/server.test.mjs && node tests/browser.test.mjs"
   },
   "dependencies": {
     "@formkit/auto-animate": "^0.11.0",
@@ -33,6 +34,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.14.0",
+    "playwright-core": "^1.65.1",
     "postcss": "^8.4.24",
     "tailwindcss": "^4.3.5",
     "vite": "^8.4.0"

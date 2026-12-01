@@ -1,0 +1,223 @@
+// End-to-end test of the built app in a headless Chrome or Edge.
+// Run with `npm test` (or `node tests/browser.test.mjs` after `npm run build`).
+// Set BUNBUN_BROWSER to a browser executable if it isn't found automatically.
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright-core";
+import { repo, sleep, tempDir, check, finish, fail, waitFor, startServer } from "./helpers.mjs";
+
+const CANDIDATES = [
+  process.env.BUNBUN_BROWSER,
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/usr/bin/microsoft-edge",
+];
+const executablePath = CANDIDATES.find((p) => p && fs.existsSync(p));
+if (!executablePath) {
+  console.log("SKIP  no Chrome or Edge found; set BUNBUN_BROWSER to run the browser test");
+  process.exit(0);
+}
+
+const PORT = 4398;
+const URL_ = `http://127.0.0.1:${PORT}/`;
+const work = tempDir("bunbun-browser-test-");
+const data = path.join(work, "board.json");
+// Writes from "another process" (like the MCP server) go through the same store module.
+process.env.BUNBUN_DATA = data;
+const store = await import(pathToFileURL(path.join(repo, "server/store.js")));
+
+const board = () => JSON.parse(fs.readFileSync(data, "utf8"));
+const allCards = () => board().containers.flatMap((c) => c.cards);
+const cardById = (id) => allCards().find((c) => c.id === id);
+
+const browser = await chromium.launch({
+  executablePath,
+  headless: true,
+  args: process.env.CI ? ["--no-sandbox"] : [],
+});
+// One context for the whole run, so reopened pages share localStorage like a real browser.
+const context = await browser.newContext();
+const pageErrors = [];
+const dialogs = [];
+async function newPage() {
+  const page = await context.newPage();
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  page.on("dialog", (d) => {
+    dialogs.push(d.message());
+    d.accept();
+  });
+  return page;
+}
+const hasText = (page, text) => page.evaluate((t) => document.body.innerText.includes(t), text);
+const closeModal = (page) => page.evaluate(() => document.querySelector("#portal .bg-black\\/60")?.click());
+
+let server;
+try {
+  server = await startServer({ port: PORT, data });
+  let page = await newPage();
+  await page.goto(URL_);
+  check("board renders", await waitFor(() => hasText(page, "Backlog")));
+
+  // A board kept in localStorage by the original app moves into a fresh board file.
+  const legacy = [
+    {
+      id: "legacy-col",
+      title: "Legacy column",
+      cards: [{ id: "legacy-card", title: "Legacy card", message: "", containerId: "legacy-col", images: [], color: "text-white" }],
+    },
+  ];
+  await page.evaluate((v) => localStorage.setItem("userData", v), JSON.stringify(legacy));
+  await page.reload();
+  check("old browser board imported", await waitFor(() => hasText(page, "Legacy card")));
+  check("old browser board saved to file", await waitFor(() => cardById("legacy-card")));
+
+  // Live reload: a change written by another process shows up.
+  store.updateBoard((cs) => {
+    cs[0].cards.push({ id: "ext1", title: "External card", message: "", images: [], color: "text-white" });
+  });
+  check("external change appears", await waitFor(() => page.$('[data-cardid="ext1"]')));
+
+  // Notes added externally to a card that started empty survive opening it.
+  store.updateBoard((cs) => {
+    cs[0].cards.find((c) => c.id === "ext1").message = "- [ ] alpha\n- [ ] beta";
+  });
+  await waitFor(() => page.$('[data-cardid="ext1"] input[type=checkbox]'));
+  await page.click('[data-cardid="ext1"]');
+  await sleep(400);
+  const modal = await page.evaluate(() => {
+    const portal = document.getElementById("portal");
+    return { textarea: !!portal.querySelector("textarea"), text: portal.innerText };
+  });
+  check("card detail shows external notes, not an empty editor", !modal.textarea && modal.text.includes("alpha"), JSON.stringify(modal));
+  await closeModal(page);
+  await sleep(400);
+  check("notes kept in file", cardById("ext1").message.includes("alpha"));
+
+  // Ticking a checklist item on the card saves it.
+  await page.evaluate(() => document.querySelector('[data-cardid="ext1"] input[type=checkbox]').click());
+  check("checkbox tick saved", await waitFor(() => cardById("ext1").message === "- [x] alpha\n- [ ] beta"), JSON.stringify(cardById("ext1").message));
+
+  // Editing notes in the detail view starts from the current notes and saves.
+  await page.click('[data-cardid="ext1"]');
+  await sleep(400);
+  await page.evaluate(() => document.querySelector("#portal button").click()); // pencil
+  await sleep(300);
+  const editorValue = await page.evaluate(() => document.querySelector("#portal textarea")?.value);
+  check("notes editor starts from current notes", editorValue === "- [x] alpha\n- [ ] beta", JSON.stringify(editorValue));
+  await page.evaluate(() => {
+    const t = document.querySelector("#portal textarea");
+    t.focus();
+    t.setSelectionRange(t.value.length, t.value.length);
+  });
+  await page.keyboard.type("\n- [ ] gamma");
+  await page.evaluate(() => document.querySelectorAll("#portal button")[1].click()); // save
+  const expectedNotes = "- [x] alpha\n- [ ] beta\n- [ ] gamma";
+  check("edited notes saved", await waitFor(() => cardById("ext1").message === expectedNotes), JSON.stringify(cardById("ext1").message));
+  await closeModal(page);
+  await sleep(400);
+
+  // Renaming via the menu starts from the latest title, even after a remote rename.
+  store.updateBoard((cs) => {
+    cs[0].cards.find((c) => c.id === "ext1").title = "Renamed remotely";
+  });
+  await waitFor(() => hasText(page, "Renamed remotely"));
+  await page.evaluate(() => document.querySelector('[data-cardid="ext1"] button').click()); // ⋮
+  await sleep(300);
+  await page.evaluate(() =>
+    [...document.querySelectorAll("#portal button")].find((b) => b.textContent.trim() === "Edit").click()
+  );
+  await sleep(300);
+  const titleValue = await page.evaluate(() => document.querySelector('[data-cardid="ext1"] input[type=text]')?.value);
+  check("title editor starts from latest title", titleValue === "Renamed remotely", JSON.stringify(titleValue));
+  await page.keyboard.type(" + local");
+  await page.keyboard.press("Enter");
+  check("title edit saved", await waitFor(() => cardById("ext1").title === "Renamed remotely + local"));
+
+  // Add and title a card through the UI.
+  await page.evaluate(() => document.querySelector(".Container button.h-8.w-8").click());
+  await sleep(200);
+  await page.keyboard.type("UI card");
+  await page.keyboard.press("Enter");
+  check("new card saved", await waitFor(() => allCards().some((c) => c.title === "UI card")));
+
+  // Dragging a card to another column moves it and keeps its id.
+  store.updateBoard((cs) => {
+    cs.push({ id: "col2", title: "Second", cards: [] });
+  });
+  await waitFor(() => page.evaluate(() => document.querySelectorAll(".Container").length === 2));
+  await page.evaluate(() => {
+    const card = document.querySelector('[data-cardid="ext1"]');
+    const target = document.querySelectorAll(".Container")[1];
+    const dt = new DataTransfer();
+    const fire = (el, type) =>
+      el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    fire(card, "dragstart");
+    fire(target, "dragenter");
+    fire(target, "dragover");
+    fire(target, "drop");
+    fire(card, "dragend");
+  });
+  check(
+    "drag moves a card to another column, same id",
+    await waitFor(
+      () =>
+        board().containers[1].cards.some((c) => c.id === "ext1") &&
+        !board().containers[0].cards.some((c) => c.id === "ext1")
+    )
+  );
+
+  // Importing a file that isn't a board shows an error and leaves the board alone.
+  const bad = path.join(work, "bad.json");
+  fs.writeFileSync(bad, "{}");
+  await page.click("#settingsButton");
+  await sleep(200);
+  await (await page.$("input[type=file]")).setInputFiles(bad);
+  await sleep(600);
+  check("bad import shows an error", dialogs.some((d) => d.includes("Couldn't import")), JSON.stringify(dialogs));
+  check("board intact after a bad import", await hasText(page, "UI card"));
+
+  // Edits made while the server is down are kept, and saved on the next visit.
+  await page.reload();
+  await waitFor(() => hasText(page, "UI card"));
+  await server.stop();
+  await sleep(300);
+  await page.evaluate(() => document.querySelector("button.w-10.h-10").click()); // add column
+  await sleep(200);
+  await page.keyboard.type("Offline col");
+  await page.keyboard.press("Enter");
+  await sleep(800);
+  const unsaved = await page.evaluate(() => localStorage.getItem("bunbun.unsaved") || "");
+  check("offline edit kept in the browser", unsaved.includes("Offline col"));
+  await page.close();
+  server = await startServer({ port: PORT, data });
+  page = await newPage();
+  await page.goto(URL_);
+  check("offline edit saved after reopening", await waitFor(() => board().containers.some((c) => c.title === "Offline col"), 6000));
+  check("local copy cleared once saved", await waitFor(() => page.evaluate(() => !localStorage.getItem("bunbun.unsaved"))));
+
+  // A valid export imports.
+  const good = path.join(work, "good.json");
+  fs.writeFileSync(good, JSON.stringify([{ id: "imp", title: "Imported col", cards: [] }]));
+  await page.click("#settingsButton");
+  await sleep(200);
+  await (await page.$("input[type=file]")).setInputFiles(good);
+  check("valid import saved", await waitFor(() => board().containers.map((c) => c.title).join() === "Imported col"));
+
+  check("no uncaught page errors", pageErrors.length === 0, pageErrors.join(" | "));
+} catch (err) {
+  fail(err);
+} finally {
+  await browser.close();
+  await server?.stop();
+  fs.rmSync(work, { recursive: true, force: true });
+}
+finish();

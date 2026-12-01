@@ -82,6 +82,17 @@ closing the tab or a server outage doesn't lose them. Boards saved in the browse
 original app (before this fork) are imported on first load if the board file is still
 empty; otherwise the page offers to import them.
 
+### Checks
+
+```sh
+npm run lint    # ESLint over the app, server, MCP server and tests
+npm test        # build, then server tests and a headless browser test
+```
+
+The browser test drives an installed Chrome or Edge through `playwright-core` (no browser
+download). Set `BUNBUN_BROWSER` to the executable if it isn't found. Tests use a temporary
+board file, never `data/board.json`.
+
 ### How syncing works
 
 - `GET /api/board` returns `{ version, updatedAt, containers }`.
