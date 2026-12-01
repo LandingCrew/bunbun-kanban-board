@@ -131,6 +131,27 @@ try {
   r = await call("list_namespaces", {}, projectClient);
   check("list_namespaces marks the tools' default", r.ok && r.text.includes("- custom (default for tools)"), r.text);
 
+  // A missing board file is reported, not recreated, by listing or by tools.
+  fs.rmSync(customFile);
+  r = await call("list_namespaces");
+  check("list_namespaces reports a missing board file", r.ok && /- custom: board file missing/.test(r.text), r.text);
+  r = await call("list_board", { namespace: "custom" });
+  check("tools on a missing board file fail clearly", !r.ok && r.text.includes("missing"), r.text);
+  r = await call("create_card", { namespace: "custom", column: "To do", title: "x" });
+  check("missing board file not recreated", !r.ok && !fs.existsSync(customFile), r.text);
+
+  // Boards written by hand or by older versions: numeric ids, missing titles and notes.
+  fs.writeFileSync(
+    projFile,
+    JSON.stringify({ version: 3, updatedAt: null, containers: [{ id: 42, cards: [{ id: 7, title: "Legacy" }] }, { id: "named", title: "Named", cards: [] }] })
+  );
+  r = await call("list_board", { namespace: "proj", include_notes: true });
+  check("list_board copes with numeric ids and missing titles", r.ok && r.text.includes("(untitled column)") && r.text.includes("Legacy"), r.text);
+  r = await call("move_card", { namespace: "proj", card: "Legacy", column: "Named" });
+  check("lookups cope with numeric ids", r.ok, r.text);
+  r = await call("search_cards", { namespace: "proj", query: "legacy" });
+  check("search copes with missing notes", r.ok && r.text.includes("Legacy"), r.text);
+
   r = await call("remove_namespace", { name: "proj" });
   check("remove_namespace keeps the file", r.ok && fs.existsSync(projFile), r.text);
   r = await call("list_board", { namespace: "proj" });

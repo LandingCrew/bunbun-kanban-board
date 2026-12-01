@@ -39,13 +39,20 @@ const position = z
 
 // ---------- lookup helpers ----------
 
+// Boards written by hand or by older versions may have numeric ids or missing titles.
+const idOf = (x) => String(x.id);
+const titleOf = (x) => (typeof x.title === "string" ? x.title : "");
+
 function findColumn(containers, ref) {
   const r = String(ref).trim().toLowerCase();
   const hits = containers.filter(
-    (c) => c.id === ref || c.title.trim().toLowerCase() === r || (r.length >= 4 && c.id.startsWith(r))
+    (c) =>
+      idOf(c) === String(ref) ||
+      titleOf(c).trim().toLowerCase() === r ||
+      (r.length >= 4 && idOf(c).startsWith(r))
   );
   if (hits.length === 1) return hits[0];
-  const names = containers.map((c) => `"${c.title}"`).join(", ");
+  const names = containers.map((c) => `"${titleOf(c)}"`).join(", ");
   throw new Error(
     hits.length === 0
       ? `No column matches "${ref}". Columns: ${names}`
@@ -56,9 +63,9 @@ function findColumn(containers, ref) {
 function findCard(containers, ref) {
   const r = String(ref).trim();
   const all = containers.flatMap((c) => c.cards.map((card) => ({ card, column: c })));
-  let hits = all.filter(({ card }) => card.id === r);
-  if (!hits.length && r.length >= 4) hits = all.filter(({ card }) => card.id.startsWith(r));
-  if (!hits.length) hits = all.filter(({ card }) => card.title.trim().toLowerCase() === r.toLowerCase());
+  let hits = all.filter(({ card }) => idOf(card) === r);
+  if (!hits.length && r.length >= 4) hits = all.filter(({ card }) => idOf(card).startsWith(r));
+  if (!hits.length) hits = all.filter(({ card }) => titleOf(card).trim().toLowerCase() === r.toLowerCase());
   if (hits.length === 1) return hits[0];
   throw new Error(
     hits.length === 0
@@ -75,9 +82,9 @@ function insertAt(cards, card, pos = "bottom") {
 
 // ---------- formatting ----------
 
-const shortId = (card) => card.id.slice(0, 8);
+const shortId = (x) => idOf(x).slice(0, 8);
 
-function checklist(message) {
+function checklist(message = "") {
   const done = (message.match(/^\s*- \[x\]/gim) || []).length;
   const open = (message.match(/^\s*- \[ \]/gm) || []).length;
   return done + open ? ` [${done}/${done + open}]` : "";
@@ -85,9 +92,10 @@ function checklist(message) {
 
 function cardLine(card) {
   const tags = [];
-  if (card.color !== COLORS.default) tags.push(colorName(card.color));
-  if (card.images.length) tags.push(`${card.images.length} image${card.images.length > 1 ? "s" : ""}`);
-  if (card.message.trim()) tags.push("has notes");
+  const images = card.images ?? [];
+  if (card.color && card.color !== COLORS.default) tags.push(colorName(card.color));
+  if (images.length) tags.push(`${images.length} image${images.length > 1 ? "s" : ""}`);
+  if ((card.message ?? "").trim()) tags.push("has notes");
   return `- ${shortId(card)} ${card.title || "(untitled)"}${checklist(card.message)}${tags.length ? ` (${tags.join(", ")})` : ""}`;
 }
 
@@ -97,7 +105,7 @@ function cardDetail(card, column) {
     `id: ${card.id}`,
     `column: ${column.title}`,
     `color: ${colorName(card.color)}`,
-    `images: ${card.images.length}`,
+    `images: ${(card.images ?? []).length}`,
     "",
     card.message || "(no notes)",
   ].join("\n");
@@ -143,9 +151,13 @@ tool(
     const out = listNamespaces().map(({ name, file }) => {
       let summary;
       try {
-        const board = getNamespace(name).store.readBoard();
-        const cards = board.containers.reduce((n, c) => n + c.cards.length, 0);
-        summary = `${board.containers.length} columns, ${cards} cards`;
+        const board = getNamespace(name).store.peekBoard();
+        if (board) {
+          const cards = board.containers.reduce((n, c) => n + (c.cards?.length ?? 0), 0);
+          summary = `${board.containers.length} columns, ${cards} cards`;
+        } else {
+          summary = "board file missing";
+        }
       } catch (err) {
         summary = `unreadable: ${err.message}`;
       }
@@ -210,10 +222,10 @@ boardTool(
     const columns = column ? [findColumn(board.containers, column)] : board.containers;
     const out = [`Board "${ns.name}" v${board.version}, updated ${board.updatedAt ?? "never"}`];
     for (const c of columns) {
-      out.push("", `## ${c.title || "(untitled column)"} (${c.cards.length})  id: ${c.id.slice(0, 8)}`);
+      out.push("", `## ${titleOf(c) || "(untitled column)"} (${c.cards.length})  id: ${shortId(c)}`);
       for (const card of c.cards) {
         out.push(cardLine(card));
-        if (include_notes && card.message.trim())
+        if (include_notes && (card.message ?? "").trim())
           out.push(card.message.replace(/^/gm, "    "));
       }
     }
@@ -232,7 +244,7 @@ boardTool(
     const q = query.toLowerCase();
     const hits = store.readBoard().containers.flatMap((c) =>
       c.cards
-        .filter((card) => card.title.toLowerCase().includes(q) || card.message.toLowerCase().includes(q))
+        .filter((card) => titleOf(card).toLowerCase().includes(q) || (card.message ?? "").toLowerCase().includes(q))
         .map((card) => `${cardLine(card)}  in "${c.title}"`)
     );
     return hits.length ? hits.join("\n") : `No cards match "${query}".`;

@@ -162,65 +162,111 @@ export function parseBoard(raw) {
   return board;
 }
 
-// Keep each card's containerId consistent with the column it sits in.
+/**
+ * A fingerprint of the file's exact contents. Changes are detected by this rather
+ * than by `version`, which a replaced file (git pull, a restored backup) can repeat.
+ */
+export const etagOf = (text) => crypto.createHash("sha1").update(text).digest("base64url");
+
+const isId = (x) => (typeof x === "string" && x !== "") || Number.isFinite(x);
+const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
+
+// Checks the board's shape and fills in missing fields, so every reader (the page,
+// the MCP tools) can rely on them. Keeps each card's containerId matching its column.
 function normalize(containers) {
-  if (!Array.isArray(containers)) {
-    throw Object.assign(new Error("containers must be an array"), { status: 400 });
-  }
+  if (!Array.isArray(containers)) throw badRequest("containers must be an array");
   for (const c of containers) {
-    c.cards = Array.isArray(c.cards) ? c.cards : [];
+    if (!isRecord(c) || !isId(c.id)) throw badRequest("every column needs an id");
+    if (typeof c.title !== "string") c.title = "";
+    if (c.cards !== undefined && !Array.isArray(c.cards)) throw badRequest("a column's cards must be an array");
+    c.cards = c.cards ?? [];
     for (const card of c.cards) {
+      if (!isRecord(card) || !isId(card.id)) throw badRequest("every card needs an id");
+      if (typeof card.title !== "string") card.title = "";
+      if (typeof card.message !== "string") card.message = "";
+      if (typeof card.color !== "string") card.color = COLORS.default;
+      card.images = Array.isArray(card.images) ? card.images.filter((i) => typeof i === "string") : [];
       card.containerId = c.id;
-      card.images = Array.isArray(card.images) ? card.images : [];
     }
   }
   return containers;
 }
 
-/** The store for one board file. */
-export function createStore(file) {
+/**
+ * The store for one board file. With `createIfMissing`, a missing file is created
+ * with the default columns on first use; otherwise reads and writes report it
+ * missing (a board in a repo shouldn't be silently recreated, say on another branch).
+ */
+export function createStore(file, { createIfMissing = false } = {}) {
   file = path.resolve(file);
+
+  const missingError = () =>
+    Object.assign(new Error(`The board file is missing: ${file}`), {
+      status: 404,
+      code: "board_file_missing",
+    });
 
   function readUnlocked() {
     const raw = readFileIfExists(file);
-    return raw === null ? null : parseBoard(raw);
+    return raw === null ? null : { ...parseBoard(raw), etag: etagOf(raw) };
   }
 
-  const writeUnlocked = (board) => writeFileAtomic(file, JSON.stringify(board, null, 2));
+  // Writes the board (without its etag) and returns it with the new file's etag.
+  function writeUnlocked({ version, updatedAt, containers }) {
+    const text = JSON.stringify({ version, updatedAt, containers }, null, 2);
+    writeFileAtomic(file, text);
+    return { version, updatedAt, containers, etag: etagOf(text) };
+  }
+
   const withLock = (fn) => withFileLock(file, fn);
+
+  function create() {
+    return withLock(() => {
+      const existing = readUnlocked();
+      if (existing) return existing;
+      return writeUnlocked({ version: 1, updatedAt: new Date().toISOString(), containers: seedContainers() });
+    });
+  }
 
   return {
     file,
 
-    /** Read the board, creating it with the default columns if the file does not exist. */
+    /** The board, or null if the file doesn't exist. Never creates it. */
+    peekBoard: readUnlocked,
+
+    /** The board; a missing file is created if `createIfMissing`, else an error. */
     readBoard() {
       const board = readUnlocked();
       if (board) return board;
-      return withLock(() => {
-        const existing = readUnlocked();
-        if (existing) return existing;
-        const fresh = { version: 1, updatedAt: new Date().toISOString(), containers: seedContainers() };
-        writeUnlocked(fresh);
-        return fresh;
-      });
+      if (!createIfMissing) throw missingError();
+      return create();
+    },
+
+    /** The board, creating the file with the default columns if it doesn't exist. */
+    ensureBoard() {
+      return readUnlocked() || create();
     },
 
     /**
-     * Replace the whole board (used by the browser).
-     * Returns { ok: true, board } or { ok: false, board } when baseVersion is stale.
+     * Replace the whole board (used by the browser). The save is refused if the file
+     * changed since the caller read it: `baseEtag` if given, else `baseVersion`.
+     * Returns { ok: true, board } or { ok: false, board } with the current board.
      */
-    replaceBoard(containers, baseVersion) {
+    replaceBoard(containers, { baseVersion, baseEtag } = {}) {
       return withLock(() => {
-        const current = readUnlocked() || { version: 0, containers: [] };
-        if (baseVersion != null && baseVersion !== current.version) {
-          return { ok: false, board: current };
+        let current = readUnlocked();
+        if (!current) {
+          if (!createIfMissing) throw missingError();
+          current = { version: 0, etag: null };
         }
-        const board = {
+        const stale = baseEtag != null ? baseEtag !== current.etag : baseVersion != null && baseVersion !== current.version;
+        if (stale) return { ok: false, board: current };
+        const board = writeUnlocked({
           version: current.version + 1,
           updatedAt: new Date().toISOString(),
           containers: normalize(containers),
-        };
-        writeUnlocked(board);
+        });
         return { ok: true, board };
       });
     },
@@ -231,27 +277,30 @@ export function createStore(file) {
      */
     updateBoard(fn) {
       return withLock(() => {
-        const current = readUnlocked() || { version: 0, containers: seedContainers() };
+        let current = readUnlocked();
+        if (!current) {
+          if (!createIfMissing) throw missingError();
+          current = { version: 0, containers: seedContainers() };
+        }
         const containers = structuredClone(current.containers);
         const result = fn(containers);
-        const board = {
+        const board = writeUnlocked({
           version: current.version + 1,
           updatedAt: new Date().toISOString(),
           containers: normalize(containers),
-        };
-        writeUnlocked(board);
+        });
         return { board, result };
       });
     },
 
-    /** Calls `onChange(board)` whenever the file changes on disk, from any process. */
+    /** Calls `onChange(board)` whenever the file's contents change, from any process. */
     watchBoard(onChange) {
-      let lastVersion = null;
+      let lastEtag = null;
       const check = () => {
         try {
           const board = readUnlocked();
-          if (board && board.version !== lastVersion) {
-            lastVersion = board.version;
+          if (board && board.etag !== lastEtag) {
+            lastEtag = board.etag;
             onChange(board);
           }
         } catch {

@@ -37,11 +37,34 @@ export class NamespaceError extends Error {
   }
 }
 
-function readRegistry() {
-  const raw = readFileIfExists(REGISTRY_FILE);
-  if (raw === null) return {};
-  const data = JSON.parse(raw);
-  return data && typeof data.namespaces === "object" && data.namespaces ? data.namespaces : {};
+// Why the registry couldn't be read, if it couldn't; reported alongside lookups.
+let registryProblem = null;
+
+// Reads the registry. If it's broken (say a hand edit left a trailing comma), readers
+// carry on with just "default" and a warning; `strict` callers, which would rewrite
+// the file and lose its entries, get an error instead.
+function readRegistry({ strict = false } = {}) {
+  let raw;
+  try {
+    raw = readFileIfExists(REGISTRY_FILE);
+    if (raw === null) {
+      registryProblem = null;
+      return {};
+    }
+    const data = JSON.parse(raw);
+    if (data === null || typeof data !== "object" || Array.isArray(data) ||
+        (data.namespaces !== undefined && (typeof data.namespaces !== "object" || data.namespaces === null || Array.isArray(data.namespaces)))) {
+      throw new Error('expected { "namespaces": { ... } }');
+    }
+    registryProblem = null;
+    return data.namespaces ?? {};
+  } catch (err) {
+    const problem = `${REGISTRY_FILE} can't be read (${err.message}). Only "${DEFAULT_NAMESPACE}" is available until it's fixed.`;
+    if (problem !== registryProblem) console.warn(`[bunbun] ${problem}`);
+    registryProblem = problem;
+    if (strict) throw new NamespaceError(problem, 500);
+    return {};
+  }
 }
 
 function writeRegistry(entries) {
@@ -128,10 +151,13 @@ export function listNamespaces() {
   return list;
 }
 
+// Only the default board is created when its file is missing (first run). Other
+// boards may live in repos, where a missing file means "not on this branch".
 const stores = new Map();
-function storeFor(file) {
-  if (!stores.has(file)) stores.set(file, createStore(file));
-  return stores.get(file);
+function storeFor(file, { createIfMissing = false } = {}) {
+  const key = `${createIfMissing}:${file}`;
+  if (!stores.has(key)) stores.set(key, createStore(file, { createIfMissing }));
+  return stores.get(key);
 }
 
 /** The namespace called `name`, with its store: { name, file, store }. */
@@ -139,9 +165,10 @@ export function getNamespace(name) {
   const ns = listNamespaces().find((n) => n.name === name);
   if (!ns) {
     const names = listNamespaces().map((n) => n.name).join(", ");
-    throw new NamespaceError(`No namespace "${name}". Namespaces: ${names}.`, 404);
+    const note = registryProblem ? ` ${registryProblem}` : "";
+    throw new NamespaceError(`No namespace "${name}". Namespaces: ${names}.${note}`, 404);
   }
-  return { ...ns, store: storeFor(ns.file) };
+  return { ...ns, store: storeFor(ns.file, { createIfMissing: name === DEFAULT_NAMESPACE }) };
 }
 
 /**
@@ -164,7 +191,7 @@ export function createNamespace(name, filePath, { roots = boardRoots() } = {}) {
   const file = path.resolve(HOME, stored);
 
   return withFileLock(REGISTRY_FILE, () => {
-    const entries = readRegistry();
+    const entries = readRegistry({ strict: true });
     if (name === DEFAULT_NAMESPACE || entries[name]) {
       throw new NamespaceError(`Namespace "${name}" already exists.`, 409);
     }
@@ -185,7 +212,7 @@ export function createNamespace(name, filePath, { roots = boardRoots() } = {}) {
     }
     entries[name] = { path: stored };
     writeRegistry(entries);
-    storeFor(file).readBoard(); // creates the file if it's new
+    storeFor(file).ensureBoard(); // creates the file if it's new
     return { name, file, existed: raw !== null };
   });
 }
@@ -196,7 +223,7 @@ export function removeNamespace(name) {
     throw new NamespaceError(`The "${DEFAULT_NAMESPACE}" namespace can't be removed.`, 400);
   }
   return withFileLock(REGISTRY_FILE, () => {
-    const entries = readRegistry();
+    const entries = readRegistry({ strict: true });
     if (!entries[name]) throw new NamespaceError(`No namespace "${name}".`, 404);
     const file = path.resolve(HOME, entries[name].path);
     delete entries[name];

@@ -4,19 +4,25 @@ import { DIRECTIONS } from "./Classes/Directions";
 import { COLORS } from "./Classes/Colors";
 import { downloadText, parseContainers, DEFAULT_NAMESPACE } from "./boardData";
 
-// Identifies this tab, so the server's change events for our own saves can be ignored.
-const CLIENT_ID = uuid();
 const SAVE_DELAY_MS = 300;
-// Browsers refuse keepalive requests with bodies over 64 KB.
+// Browsers refuse keepalive requests with bodies over 64 KB (counted in bytes).
 const KEEPALIVE_MAX_BYTES = 60 * 1024;
 
 // Where the board lived before it was saved to a file on the server. Never deleted.
 const LEGACY_KEY = "userData";
 const LEGACY_HANDLED_KEY = "bunbun.legacyImportHandled";
-// A local copy of edits the server hasn't confirmed yet, so closing the tab
-// (or the server being down) doesn't lose them. One per namespace.
-const unsavedKeyFor = (namespace) =>
-  namespace === DEFAULT_NAMESPACE ? "bunbun.unsaved" : `bunbun.unsaved.${namespace}`;
+
+// Each open board keeps a local copy of edits the server hasn't confirmed yet, so
+// closing the tab (or the server being down) doesn't lose them. Copies are per tab,
+// so one tab can't delete another's; a tab's heartbeat tells others it's still open.
+// Only copies left by tabs that are gone are recovered.
+const backupPrefix = (namespace) => `bunbun.unsaved.${namespace}.`;
+const aliveKey = (clientId) => `bunbun.tab.${clientId}`;
+const HEARTBEAT_MS = 5000;
+const TAB_GONE_MS = 15000;
+// Backup keys from before backups were per tab.
+const oldBackupKeys = (namespace) =>
+  namespace === DEFAULT_NAMESPACE ? ["bunbun.unsaved", "bunbun.unsaved.default"] : [`bunbun.unsaved.${namespace}`];
 
 // localStorage can be missing, full, or blocked; none of that should break the board.
 const storage = {
@@ -41,11 +47,54 @@ const storage = {
       // storage blocked
     }
   },
+  keys() {
+    try {
+      return Object.keys(localStorage);
+    } catch {
+      return [];
+    }
+  },
 };
+
+const isTabAlive = (clientId) => Date.now() - Number(storage.get(aliveKey(clientId)) || 0) < TAB_GONE_MS;
+
+// Backups left behind by tabs that are gone, newest first: [{ key, saved }].
+function orphanedBackups(namespace) {
+  const prefix = backupPrefix(namespace);
+  const found = [];
+  for (const key of storage.keys()) {
+    if (key.startsWith("bunbun.tab.")) {
+      // Forget heartbeats of tabs closed long ago.
+      if (Date.now() - Number(storage.get(key) || 0) > 60 * 60 * 1000) storage.remove(key);
+      continue;
+    }
+    const isOld = oldBackupKeys(namespace).includes(key);
+    if (!isOld && !(key.startsWith(prefix) && !isTabAlive(key.slice(prefix.length)))) continue;
+    try {
+      const saved = JSON.parse(storage.get(key));
+      saved.containers = parseContainers(saved.containers);
+      found.push({ key, saved });
+    } catch {
+      storage.remove(key);
+    }
+  }
+  return found.sort((a, b) => (b.saved.savedAt ?? 0) - (a.saved.savedAt ?? 0));
+}
+
+// The size of a request body in bytes (body.length counts UTF-16 characters).
+const byteLength = (text) => new Blob([text]).size;
 
 // A board nobody has touched yet: the server's default columns, with no cards.
 const isFreshBoard = (board) =>
   board.version <= 1 && board.containers.every((c) => c.cards.length === 0);
+
+async function errorMessage(res) {
+  try {
+    return (await res.json()).error || `${res.status} ${res.statusText}`;
+  } catch {
+    return `${res.status} ${res.statusText}`;
+  }
+}
 
 const GlobalContext = React.createContext({});
 export const useGlobalContext = () => useContext(GlobalContext);
@@ -53,11 +102,15 @@ export const useGlobalContext = () => useContext(GlobalContext);
 // Render with key={namespace}, so switching boards starts a fresh provider.
 export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE }) => {
   const API = `/api/ns/${encodeURIComponent(namespace)}`;
-  const UNSAVED_KEY = unsavedKeyFor(namespace);
+  // Identifies this provider, so the server's change events for its own saves can be
+  // ignored. Per provider rather than per page: after switching away and back, the
+  // old provider's last save must still count as someone else's change.
+  const [clientId] = useState(uuid);
+  const BACKUP_KEY = backupPrefix(namespace) + clientId;
 
   // The board lives on the server, in the namespace's board file; null until loaded.
   const [containers, setContainers] = useState(null);
-  const [missing, setMissing] = useState(false); // no such namespace
+  const [missing, setMissing] = useState(null); // why the board can't be shown
   const [online, setOnline] = useState(true);
   const [notice, setNotice] = useState(null);
   // A question for the user: { message, actions: [{ label, run, keepOpen? }] }.
@@ -66,11 +119,14 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
   const containersRef = useRef(null);
   containersRef.current = containers;
   const versionRef = useRef(null); // server version our state is based on
-  const syncedJsonRef = useRef(null); // the server's containers at that version, as JSON
+  const etagRef = useRef(null); // fingerprint of the board file our state is based on
+  const syncedJsonRef = useRef(null); // the server's containers at that point, as JSON
   const saveTimerRef = useRef(null);
   const savingRef = useRef(false);
   const loadedRef = useRef(false); // the first load has finished
   const missedChangeRef = useRef(false); // a remote change arrived while we couldn't take it
+  const conflictRef = useRef(null); // the server's board, while the user picks a version
+  const closedRef = useRef(false); // this provider is unmounted (board switched)
 
   const hasLocalChanges = () =>
     containersRef.current !== null &&
@@ -78,6 +134,7 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
 
   function adopt(board) {
     versionRef.current = board.version;
+    etagRef.current = board.etag;
     syncedJsonRef.current = JSON.stringify(board.containers);
     // Keep the ref current too, so checks before the next render see the new board.
     containersRef.current = board.containers;
@@ -87,7 +144,7 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
   async function fetchBoard() {
     const res = await fetch(`${API}/board`, { cache: "no-store" });
     if (res.status === 404) {
-      setMissing(true);
+      setMissing(await errorMessage(res));
       return;
     }
     if (!res.ok) throw new Error(`GET ${API}/board: ${res.status}`);
@@ -95,7 +152,7 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
     setOnline(true);
     // The user edited, or a save started, while this request was in flight. Don't
     // overwrite that; the save resolves it (refetching after, or via a 409).
-    if (savingRef.current || (loadedRef.current && hasLocalChanges())) {
+    if (savingRef.current || conflictRef.current || (loadedRef.current && hasLocalChanges())) {
       missedChangeRef.current = true;
       return;
     }
@@ -105,42 +162,50 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
       // Only the default board can be the one the original app kept in this browser.
       if (!recoverUnsavedEdits(board) && namespace === DEFAULT_NAMESPACE) offerLegacyImport(board);
     } else {
-      storage.remove(UNSAVED_KEY);
+      storage.remove(BACKUP_KEY);
     }
   }
 
   const refetch = () => fetchBoard().catch(() => setOnline(false));
 
-  // Edits kept locally whose save never reached the server (tab closed, server down).
+  // Edits a closed tab kept locally but never got to the server (tab closed, server
+  // down). One at a time, newest first; any others are offered on the next load.
   function recoverUnsavedEdits(board) {
-    const raw = storage.get(UNSAVED_KEY);
-    if (!raw) return false;
-    let saved;
-    try {
-      saved = JSON.parse(raw);
-      saved.containers = parseContainers(saved.containers);
-    } catch {
-      storage.remove(UNSAVED_KEY);
-      return false;
-    }
-    if (JSON.stringify(saved.containers) === JSON.stringify(board.containers)) {
-      storage.remove(UNSAVED_KEY);
-      return false;
-    }
-    if (saved.baseVersion === board.version) {
-      // Nothing changed on the server since, so just finish saving them.
-      setContainers(saved.containers);
+    for (const { key, saved } of orphanedBackups(namespace)) {
+      if (JSON.stringify(saved.containers) === JSON.stringify(board.containers)) {
+        storage.remove(key); // they did reach the server after all
+        continue;
+      }
+      const unchanged =
+        saved.baseEtag != null ? saved.baseEtag === board.etag : saved.baseVersion === board.version;
+      if (unchanged) {
+        // Nothing changed on the server since, so just finish saving them.
+        storage.remove(key);
+        setContainers(saved.containers);
+        return true;
+      }
+      setPrompt({
+        message:
+          "This browser has edits that never reached the server, and the board has changed since then. Restore your edits over the current board, or discard them?",
+        actions: [
+          {
+            label: "Restore my edits",
+            run: () => {
+              storage.remove(key);
+              setContainers(saved.containers);
+            },
+          },
+          {
+            label: "Download them",
+            keepOpen: true,
+            run: () => downloadText(`kanban-${namespace}-unsaved-edits.txt`, JSON.stringify(saved.containers)),
+          },
+          { label: "Discard", run: () => storage.remove(key) },
+        ],
+      });
       return true;
     }
-    setPrompt({
-      message:
-        "This browser has edits that never reached the server, and the board has changed since then. Restore your edits over the current board, or discard them?",
-      actions: [
-        { label: "Restore my edits", run: () => setContainers(saved.containers) },
-        { label: "Discard", run: () => storage.remove(UNSAVED_KEY) },
-      ],
-    });
-    return true;
+    return false;
   }
 
   // Boards from before the server existed were kept only in localStorage.
@@ -185,42 +250,102 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
     });
   }
 
+  // Our save was refused because the board changed elsewhere (another tab, Claude, a
+  // git pull). Saving pauses, the local edits and their backup stay, and the user picks.
+  function resolveConflict(latest) {
+    if (JSON.stringify(latest.containers) === JSON.stringify(containersRef.current)) {
+      adopt(latest); // the same edit was made both places
+      storage.remove(BACKUP_KEY);
+      return;
+    }
+    conflictRef.current = latest;
+    setPrompt({
+      message:
+        "The board was changed elsewhere (another tab, Claude, or the file itself) while you had unsaved edits. Keep your version, which replaces those changes, or use the latest board, which discards your edits?",
+      actions: [
+        {
+          label: "Keep my version",
+          run: () => {
+            const theirs = conflictRef.current;
+            conflictRef.current = null;
+            versionRef.current = theirs.version;
+            etagRef.current = theirs.etag;
+            syncedJsonRef.current = JSON.stringify(theirs.containers);
+            scheduleSave(0);
+          },
+        },
+        {
+          label: "Use the latest board",
+          run: () => {
+            const theirs = conflictRef.current;
+            conflictRef.current = null;
+            adopt(theirs);
+            storage.remove(BACKUP_KEY);
+            if (missedChangeRef.current) {
+              missedChangeRef.current = false;
+              refetch();
+            }
+          },
+        },
+        {
+          label: "Download my version",
+          keepOpen: true,
+          run: () => downloadText(`kanban-${namespace}-my-version.txt`, JSON.stringify(containersRef.current)),
+        },
+      ],
+    });
+  }
+
   function scheduleSave(delay = SAVE_DELAY_MS) {
     clearTimeout(saveTimerRef.current);
+    if (closedRef.current) return;
     saveTimerRef.current = setTimeout(save, delay);
   }
 
   async function save({ keepalive = false } = {}) {
     if (savingRef.current) return scheduleSave(100);
-    if (!hasLocalChanges()) return;
+    if (conflictRef.current || !hasLocalChanges()) return;
     clearTimeout(saveTimerRef.current);
     const snapshot = containersRef.current;
     const json = JSON.stringify(snapshot);
-    const body = JSON.stringify({ baseVersion: versionRef.current, containers: snapshot });
+    const body = JSON.stringify({
+      baseEtag: etagRef.current,
+      baseVersion: versionRef.current,
+      containers: snapshot,
+    });
     savingRef.current = true;
     try {
       const res = await fetch(`${API}/board`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", "X-Client-Id": CLIENT_ID },
+        headers: { "Content-Type": "application/json", "X-Client-Id": clientId },
         body,
         // Lets the request finish after the tab closes (small bodies only).
-        keepalive: keepalive && body.length <= KEEPALIVE_MAX_BYTES,
+        keepalive: keepalive && byteLength(body) <= KEEPALIVE_MAX_BYTES,
       });
-      if (res.status === 409) {
-        // Someone else (another tab, the MCP server) saved first. Take theirs.
-        missedChangeRef.current = false;
-        adopt(await res.json());
-        storage.remove(UNSAVED_KEY);
-        setNotice("The board changed elsewhere at the same moment, so your last edit was replaced by the latest version.");
-      } else if (!res.ok) {
-        throw new Error(`PUT ${API}/board: ${res.status}`);
-      } else {
-        versionRef.current = (await res.json()).version;
+      if (res.ok) {
+        const saved = await res.json();
+        versionRef.current = saved.version;
+        etagRef.current = saved.etag;
         syncedJsonRef.current = json;
-        if (!hasLocalChanges()) storage.remove(UNSAVED_KEY);
+        if (!hasLocalChanges()) storage.remove(BACKUP_KEY);
+        setOnline(true);
+      } else if (res.status === 409) {
+        missedChangeRef.current = false;
+        resolveConflict(await res.json());
+        setOnline(true);
+      } else if (res.status === 404) {
+        // The namespace was removed, or its file is gone. Retrying won't help; the
+        // edits stay in this browser's backup.
+        setMissing(await errorMessage(res));
+      } else if (res.status < 500) {
+        // The server refused this board (e.g. too large). Retrying sends the same thing.
+        setNotice(`Couldn't save: ${await errorMessage(res)} Your changes are kept in this browser.`);
+        setOnline(true);
+      } else {
+        throw new Error(`PUT ${API}/board: ${res.status}`);
       }
-      setOnline(true);
     } catch (err) {
+      // Network failure or server error: keep trying while this board is open.
       console.error(err);
       setOnline(false);
       scheduleSave(2000);
@@ -229,7 +354,7 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
     }
     // A remote change was skipped during the save. With no newer local edits, catch
     // up now; otherwise the pending save gets a 409 and picks it up that way.
-    if (missedChangeRef.current && !hasLocalChanges()) {
+    if (missedChangeRef.current && !conflictRef.current && !hasLocalChanges()) {
       missedChangeRef.current = false;
       refetch();
     }
@@ -239,14 +364,20 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
   // The functions used here only read refs and call state setters, so the copies
   // from the first render stay correct; this effect must run once per mount.
   useEffect(() => {
+    closedRef.current = false;
+    const beat = () => storage.set(aliveKey(clientId), String(Date.now()));
+    beat();
+    const heartbeat = setInterval(beat, HEARTBEAT_MS);
+
     // eslint-disable-next-line react-hooks/set-state-in-effect -- fetching data on mount
     refetch();
     const events = new EventSource(`${API}/events`);
     events.onmessage = (e) => {
-      const { version, origin } = JSON.parse(e.data);
-      if (origin === CLIENT_ID || version === versionRef.current) return;
-      // Mid-save or with unsaved edits, the save resolves it; remember to catch up after.
-      if (savingRef.current || hasLocalChanges()) {
+      const { etag, origin } = JSON.parse(e.data);
+      if (origin === clientId || etag === etagRef.current) return;
+      // Mid-save, mid-conflict or with unsaved edits, the save resolves it; remember
+      // to catch up after.
+      if (savingRef.current || conflictRef.current || hasLocalChanges()) {
         missedChangeRef.current = true;
         return;
       }
@@ -254,7 +385,7 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
     };
     events.onopen = () => setOnline(true);
     events.onerror = () => {
-      // An unknown namespace answers 404; stop retrying.
+      // A missing board answers 404 and the stream closes for good; that's not offline.
       if (events.readyState === EventSource.CLOSED) return;
       setOnline(false);
     };
@@ -263,14 +394,30 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
     const flush = () => {
       if (document.visibilityState === "hidden") save({ keepalive: true });
     };
-    document.addEventListener("visibilitychange", flush);
-    window.addEventListener("pagehide", flush);
-    return () => {
-      events.close();
-      // Switching boards: send this one's pending edits now.
+    // A closing tab stops counting as open, so a tab opened right after it can
+    // recover its backup. If the page comes back (back/forward cache), it beats again.
+    const onPageHide = () => {
       save({ keepalive: true });
+      storage.remove(aliveKey(clientId));
+    };
+    const onPageShow = (e) => {
+      if (e.persisted) beat();
+    };
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      // Switching boards: send this one's pending edits now, once, without retries.
+      // If that fails, the backup is recovered when the board is opened again.
+      clearTimeout(saveTimerRef.current);
+      save({ keepalive: true });
+      closedRef.current = true;
+      clearInterval(heartbeat);
+      storage.remove(aliveKey(clientId));
+      events.close();
       document.removeEventListener("visibilitychange", flush);
-      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
   }, []);
@@ -279,8 +426,13 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
   useEffect(() => {
     if (containers !== null && hasLocalChanges()) {
       storage.set(
-        UNSAVED_KEY,
-        JSON.stringify({ baseVersion: versionRef.current, containers })
+        BACKUP_KEY,
+        JSON.stringify({
+          baseEtag: etagRef.current,
+          baseVersion: versionRef.current,
+          savedAt: Date.now(),
+          containers,
+        })
       );
       scheduleSave();
     }
@@ -529,8 +681,9 @@ export const GlobalContextProvider = ({ children, namespace = DEFAULT_NAMESPACE 
       }}
     >
       {missing ? (
-        <div className="h-screen flex flex-col gap-3 items-center justify-center text-white">
-          <p>There&apos;s no board called &quot;{namespace}&quot;.</p>
+        <div className="h-screen flex flex-col gap-3 items-center justify-center text-white px-4 text-center">
+          <p className="font-semibold">Can&apos;t open the board &quot;{namespace}&quot;.</p>
+          <p className="text-gray-400 max-w-xl break-words">{missing}</p>
           <a className="text-violet-400 hover:underline" href="#/">
             Go to the default board
           </a>

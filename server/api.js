@@ -4,9 +4,13 @@
 //   GET    /api/namespaces          -> { namespaces: [{ name, file }] }
 //   POST   /api/namespaces          <- { name, path? }   (201 + { name, file })
 //   DELETE /api/namespaces/:name    unregisters it; the board file is kept
-//   GET    /api/ns/:name/board      -> { version, updatedAt, containers }
-//   PUT    /api/ns/:name/board      <- { baseVersion, containers }   (409 + current board if stale)
-//   GET    /api/ns/:name/events     -> server-sent events: { version, origin } on every change
+//   GET    /api/ns/:name/board      -> { version, updatedAt, containers, etag }
+//   PUT    /api/ns/:name/board      <- { baseEtag, containers }   (409 + current board if stale;
+//                                      baseVersion is accepted instead of baseEtag)
+//   GET    /api/ns/:name/events     -> server-sent events: { version, etag, origin } on every change
+//
+// etag is a fingerprint of the board file's contents, so a file replaced with the same
+// version number (git pull, a restored backup) still counts as a change.
 //
 // /api/board and /api/events are the same as /api/ns/default/...
 
@@ -20,7 +24,9 @@ import {
   REGISTRY_FILE,
 } from "./namespaces.js";
 
-const MAX_BODY = 100 * 1024 * 1024; // images are stored inline as data URLs
+// Images are stored inline as data URLs, so boards get big. BUNBUN_MAX_BODY (bytes) is
+// mainly for tests.
+const MAX_BODY = Number(process.env.BUNBUN_MAX_BODY) || 100 * 1024 * 1024;
 
 // Hostnames the API answers to, besides localhost and IP addresses. Checking the Host
 // header stops DNS rebinding: a web page whose domain is re-pointed at 127.0.0.1 would
@@ -68,11 +74,12 @@ export function createApi() {
     let ch = channels.get(ns.file);
     if (ch) return ch;
     ch = { clients: new Set(), lastBroadcast: null };
-    // Versions can go down (file deleted, a backup restored), so compare for any change.
+    // Compared by content, not version: versions can repeat or go down when the file is
+    // replaced (git pull, a restored backup).
     ch.broadcast = (board, origin = null) => {
-      if (board.version === ch.lastBroadcast) return;
-      ch.lastBroadcast = board.version;
-      const msg = `data: ${JSON.stringify({ version: board.version, origin })}\n\n`;
+      if (board.etag === ch.lastBroadcast) return;
+      ch.lastBroadcast = board.etag;
+      const msg = `data: ${JSON.stringify({ version: board.version, etag: board.etag, origin })}\n\n`;
       for (const res of ch.clients) res.write(msg);
     };
     channels.set(ns.file, ch);
@@ -90,15 +97,25 @@ export function createApi() {
     res.end(JSON.stringify(body));
   }
 
-  function readBody(req) {
+  function readBody(req, res) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
+      let tooLarge = false;
       req.on("data", (c) => {
+        if (tooLarge) return; // drain the rest so the 413 reply can be delivered
         size += c.length;
         if (size > MAX_BODY) {
-          reject(Object.assign(new Error("Body too large"), { status: 413 }));
-          req.destroy();
+          tooLarge = true;
+          chunks.length = 0;
+          // Close the connection once the reply is out, rather than reading on.
+          res.setHeader("Connection", "close");
+          res.once("finish", () => req.destroy());
+          reject(
+            Object.assign(new Error(`The board is too big to save (over ${MAX_BODY / 1024 / 1024} MB).`), {
+              status: 413,
+            })
+          );
         } else chunks.push(c);
       });
       req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
@@ -106,8 +123,8 @@ export function createApi() {
     });
   }
 
-  async function readJson(req) {
-    const text = await readBody(req);
+  async function readJson(req, res) {
+    const text = await readBody(req, res);
     try {
       return JSON.parse(text || "{}");
     } catch {
@@ -139,7 +156,7 @@ export function createApi() {
           return send(res, 200, { namespaces: listNamespaces() });
         }
         if (req.method === "POST") {
-          const { name, path } = await readJson(req);
+          const { name, path } = await readJson(req, res);
           const created = createNamespace(name, path);
           return send(res, 201, { name: created.name, file: created.file });
         }
@@ -172,21 +189,22 @@ export function createApi() {
       }
 
       if (resource === "board" && req.method === "PUT") {
-        const { baseVersion, containers } = await readJson(req);
-        const result = ns.store.replaceBoard(containers, baseVersion);
+        const { baseVersion, baseEtag, containers } = await readJson(req, res);
+        const result = ns.store.replaceBoard(containers, { baseVersion, baseEtag });
         if (!result.ok) return send(res, 409, result.board);
         ch.broadcast(result.board, req.headers["x-client-id"] || null);
-        return send(res, 200, { version: result.board.version, updatedAt: result.board.updatedAt });
+        const { version, updatedAt, etag } = result.board;
+        return send(res, 200, { version, updatedAt, etag });
       }
 
       if (resource === "events" && req.method === "GET") {
-        const { version } = ns.store.readBoard();
+        const { version, etag } = ns.store.readBoard();
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-store",
           Connection: "keep-alive",
         });
-        res.write(`data: ${JSON.stringify({ version, origin: null })}\n\n`);
+        res.write(`data: ${JSON.stringify({ version, etag, origin: null })}\n\n`);
         ch.clients.add(res);
         const ping = setInterval(() => res.write(": ping\n\n"), 25_000);
         req.on("close", () => {

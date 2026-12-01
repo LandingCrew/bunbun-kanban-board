@@ -57,7 +57,17 @@ async function newPage() {
   });
   return page;
 }
+async function addColumn(page, title) {
+  await page.evaluate(() => document.querySelector("button.w-10.h-10").click());
+  await sleep(200);
+  await page.keyboard.type(title);
+  await page.keyboard.press("Enter");
+}
+const columnTitles = () => board().containers.map((c) => c.title);
 const hasText = (page, text) => page.evaluate((t) => document.body.innerText.includes(t), text);
+// This tab's local copies of unsaved edits for a board (one key per open board).
+const backups = (page, namespace = "default") =>
+  page.evaluate((ns) => Object.keys(localStorage).filter((k) => k.startsWith(`bunbun.unsaved.${ns}.`)).map((k) => localStorage.getItem(k)), namespace);
 const closeModal = (page) => page.evaluate(() => document.querySelector("#portal .bg-black\\/60")?.click());
 
 let server;
@@ -195,14 +205,14 @@ try {
   await page.keyboard.type("Offline col");
   await page.keyboard.press("Enter");
   await sleep(800);
-  const unsaved = await page.evaluate(() => localStorage.getItem("bunbun.unsaved") || "");
+  const unsaved = (await backups(page)).join("");
   check("offline edit kept in the browser", unsaved.includes("Offline col"));
-  await page.close();
+  await page.close({ runBeforeUnload: true }); // like closing the tab: unload events run
   server = await startServer({ port: PORT, data });
   page = await newPage();
   await page.goto(URL_);
   check("offline edit saved after reopening", await waitFor(() => board().containers.some((c) => c.title === "Offline col"), 6000));
-  check("local copy cleared once saved", await waitFor(() => page.evaluate(() => !localStorage.getItem("bunbun.unsaved"))));
+  check("local copy cleared once saved", await waitFor(async () => (await backups(page)).length === 0));
 
   // A valid export imports.
   const good = path.join(work, "good.json");
@@ -212,8 +222,72 @@ try {
   await (await page.$("input[type=file]")).setInputFiles(good);
   check("valid import saved", await waitFor(() => board().containers.map((c) => c.title).join() === "Imported col"));
 
-  // ---- namespaces ----
+  // ---- conflicts: edits made while the board changed elsewhere ----
   await page.reload(); // closes the settings menu left open by the import
+  await waitFor(() => hasText(page, "Imported col"));
+  await server.stop();
+  await sleep(300);
+  await addColumn(page, "Mine");
+  await sleep(500);
+  // Meanwhile Claude edits the board (the MCP server works without the web server).
+  store.updateBoard((cs) => {
+    cs.push({ id: "theirs", title: "Theirs", cards: [] });
+  });
+  server = await startServer({ port: PORT, data });
+  check("a conflicting save asks instead of discarding", await waitFor(() => hasText(page, "Keep my version"), 8000));
+  check(
+    "local edit still shown and backed up meanwhile",
+    (await hasText(page, "Mine")) && (await backups(page)).join("").includes("Mine")
+  );
+  await page.getByRole("button", { name: "Keep my version" }).click();
+  check(
+    "keep my version saves it",
+    await waitFor(() => columnTitles().includes("Mine") && !columnTitles().includes("Theirs")),
+    JSON.stringify(columnTitles())
+  );
+
+  await server.stop();
+  await sleep(300);
+  await addColumn(page, "Mine again");
+  await sleep(500);
+  store.updateBoard((cs) => {
+    cs.push({ id: "theirs2", title: "Theirs again", cards: [] });
+  });
+  server = await startServer({ port: PORT, data });
+  await waitFor(() => hasText(page, "Use the latest board"), 8000);
+  await page.getByRole("button", { name: "Use the latest board" }).click();
+  check(
+    "use the latest board shows their change and drops mine",
+    await waitFor(async () => (await hasText(page, "Theirs again")) && !(await hasText(page, "Mine again")))
+  );
+  check("and clears the backup", await waitFor(async () => (await backups(page)).length === 0));
+  check("file has their change only", columnTitles().includes("Theirs again") && !columnTitles().includes("Mine again"));
+
+  // ---- each tab keeps its own backup ----
+  const tabA = await newPage();
+  await tabA.goto(URL_);
+  await waitFor(() => hasText(tabA, "Theirs again"));
+  // Tab A's saves fail (as if its request never got through).
+  await tabA.route("**/api/ns/default/board", (route) =>
+    route.request().method() === "PUT" ? route.abort() : route.continue()
+  );
+  await addColumn(tabA, "Only in A");
+  await sleep(600);
+  await addColumn(page, "From B");
+  check("the other tab saves", await waitFor(() => columnTitles().includes("From B")));
+  await sleep(800);
+  check("another tab's save leaves this tab's backup alone", (await backups(page)).join("").includes("Only in A"));
+  await tabA.close({ runBeforeUnload: true });
+  const tabC = await newPage();
+  await tabC.goto(URL_);
+  check("a closed tab's edits are offered on the next load", await waitFor(() => hasText(tabC, "Restore my edits")));
+  await tabC.getByRole("button", { name: "Restore my edits" }).click();
+  check("and restored", await waitFor(() => columnTitles().includes("Only in A")), JSON.stringify(columnTitles()));
+  await tabC.close();
+  check("restored backup removed", await waitFor(async () => !(await backups(page)).join("").includes("Only in A")));
+
+  // ---- namespaces ----
+  await page.reload();
   await waitFor(() => hasText(page, "Imported col"));
   await page.click("#boardSwitcher");
   await page.waitForSelector("#portal input[aria-label='New board name']");
@@ -249,7 +323,7 @@ try {
   check("and forward again", await waitFor(() => hasText(page, "Web card")));
 
   await page.evaluate(() => { location.hash = "#/nope"; });
-  check("unknown board explained", await waitFor(() => hasText(page, "no board called")));
+  check("unknown board explained", await waitFor(() => hasText(page, "Can't open the board") && hasText(page, 'No namespace "nope"')));
 
   await page.evaluate(() => { location.hash = "#/web"; });
   await waitFor(() => hasText(page, "Web card"));
@@ -258,6 +332,27 @@ try {
   await page.click("#portal button[aria-label='Remove web']");
   check("removing the open board goes to default", await waitFor(async () => (await page.evaluate(() => location.hash)) === "#/" && hasText(page, "Imported col")));
   check("removed board's file kept", fs.existsSync(webFile) && webCards().some((c) => c.title === "Web card"));
+
+  // Removing the open board while an edit is pending doesn't start a retry loop.
+  await fetch(URL_ + "api/namespaces", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "loop" }),
+  });
+  await page.evaluate(() => { location.hash = "#/loop"; });
+  await waitFor(() => hasText(page, "Backlog"));
+  const loopPuts = [];
+  page.on("request", (req) => {
+    if (req.method() === "PUT" && req.url().includes("/api/ns/loop/")) loopPuts.push(req.url());
+  });
+  await page.evaluate(() => document.querySelector("button.w-10.h-10").click());
+  await fetch(URL_ + "api/namespaces/loop", { method: "DELETE" });
+  await page.keyboard.type("Doomed");
+  await page.keyboard.press("Enter");
+  check("a removed board is explained", await waitFor(() => hasText(page, "Can't open the board")));
+  await sleep(5000);
+  check("and saves aren't retried", loopPuts.length <= 2, `${loopPuts.length} PUTs`);
+  check("not shown as server unreachable", !(await hasText(page, "Board server unreachable")));
 
   check("no uncaught page errors", pageErrors.length === 0, pageErrors.join(" | "));
 } catch (err) {

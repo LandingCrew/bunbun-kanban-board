@@ -13,6 +13,7 @@ const data = path.join(work, "board.json");
 const allowedRoot = tempDir("bunbun-allowed-root-");
 const outsideRoot = tempDir("bunbun-outside-root-");
 const BS = String.fromCharCode(92); // backslash
+const MAX_BODY = 512 * 1024; // a small body limit, so the 413 test needn't send 100 MB
 
 function request(method, p, { headers = {}, body } = {}) {
   return new Promise((resolve) => {
@@ -29,7 +30,11 @@ function request(method, p, { headers = {}, body } = {}) {
 
 let server;
 try {
-  server = await startServer({ port: PORT, data, env: { BUNBUN_BOARD_ROOTS: allowedRoot } });
+  server = await startServer({
+    port: PORT,
+    data,
+    env: { BUNBUN_BOARD_ROOTS: allowedRoot, BUNBUN_MAX_BODY: String(MAX_BODY) },
+  });
 
   let r = await request("GET", "/%");
   check("malformed URL answers 400", r.status === 400, r.status);
@@ -69,6 +74,63 @@ try {
   check("stale baseVersion answers 409", r.status === 409, r.status);
   r = await request("PUT", "/api/board", { body: "{nope" });
   check("invalid JSON body answers 400", r.status === 400, r.status);
+
+  // ---- change detection by content (etag), not just version ----
+  const putJson = (p, body) =>
+    request("PUT", p, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  let current = JSON.parse((await request("GET", "/api/board")).body);
+  check("GET returns an etag", typeof current.etag === "string" && current.etag.length > 10, current.etag);
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: current.containers });
+  const savedEtag = JSON.parse(r.body).etag;
+  check("PUT with the current etag saves and returns the new etag", r.status === 200 && savedEtag && savedEtag !== current.etag, r.body);
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: current.containers });
+  check("PUT with a stale etag answers 409", r.status === 409, r.status);
+
+  // A file replaced by different content with the same version (git pull, a backup).
+  current = JSON.parse((await request("GET", "/api/board")).body);
+  const sameVersionEvents = [];
+  const svSse = http.get({ host: "127.0.0.1", port: PORT, path: "/api/events" }, (res) =>
+    res.on("data", (d) => sameVersionEvents.push(String(d)))
+  );
+  await sleep(400);
+  fs.writeFileSync(
+    data,
+    JSON.stringify({ version: current.version, updatedAt: null, containers: [{ id: "pulled", title: "From git", cards: [] }] })
+  );
+  await sleep(1000);
+  svSse.destroy();
+  check(
+    "same-version replacement is broadcast",
+    sameVersionEvents.some((e) => e.includes(`"version":${current.version}`) && !e.includes(current.etag)),
+    JSON.stringify(sameVersionEvents)
+  );
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: current.containers });
+  check("same-version replacement makes old saves conflict", r.status === 409 && r.body.includes("From git"), r.status);
+  r = await putJson("/api/board", { baseVersion: current.version, containers: current.containers });
+  check("baseVersion alone is still accepted (older clients)", r.status === 200, r.status);
+
+  // A body over the limit gets a real 413 reply rather than a reset connection.
+  r = await request("PUT", "/api/board", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ containers: [{ id: "big", title: "x".repeat(MAX_BODY * 2), cards: [] }] }),
+  });
+  check("oversized body answers 413", r.status === 413 && r.body.includes("too big"), `${r.status} ${r.body}`);
+  r = await request("GET", "/api/board");
+  check("server fine after a 413", r.status === 200, r.status);
+
+  // The board's shape is checked; missing fields are filled in.
+  current = JSON.parse((await request("GET", "/api/board")).body);
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: [{ title: "no id", cards: [] }] });
+  check("column without an id answers 400", r.status === 400, r.status);
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: [{ id: "c", cards: [{ title: "no id" }] }] });
+  check("card without an id answers 400", r.status === 400, r.status);
+  r = await putJson("/api/board", { baseEtag: current.etag, containers: [{ id: "c", cards: [{ id: "k" }] }] });
+  const filled = JSON.parse(fs.readFileSync(data, "utf8")).containers[0];
+  check(
+    "missing titles, notes and colours are filled in",
+    r.status === 200 && filled.title === "" && filled.cards[0].title === "" && filled.cards[0].message === "" && filled.cards[0].color === "text-white",
+    JSON.stringify(filled)
+  );
 
   // ---- namespaces ----
   const json = (method, p, body) =>
@@ -158,6 +220,33 @@ try {
   check("namespace events ignore other boards", afterDefaultWrite === before, JSON.stringify(alphaEvents));
   check("namespace events see outside writes", alphaEvents.length > afterDefaultWrite, JSON.stringify(alphaEvents));
 
+  // A namespace's missing board file is reported, not silently recreated.
+  r = await json("POST", "/api/namespaces", { name: "gone" });
+  const goneFile = path.join(work, "boards", "gone.json");
+  fs.rmSync(goneFile);
+  r = await json("GET", "/api/ns/gone/board");
+  check("missing board file answers 404", r.status === 404 && r.body.includes("missing"), `${r.status} ${r.body}`);
+  await json("GET", "/api/namespaces");
+  await request("GET", "/api/ns/gone/events");
+  r = await json("PUT", "/api/ns/gone/board", { containers: [] });
+  check("saving to a missing board file answers 404", r.status === 404, r.status);
+  check("missing board file not recreated", !fs.existsSync(goneFile));
+
+  // A broken registry leaves "default" working and isn't overwritten.
+  const registryFile = path.join(work, "namespaces.json");
+  const goodRegistry = fs.readFileSync(registryFile, "utf8");
+  fs.writeFileSync(registryFile, goodRegistry.replace(/\}\s*$/, ",}"));
+  r = await request("GET", "/api/board");
+  check("broken registry: default board still works", r.status === 200, r.status);
+  r = await json("GET", "/api/namespaces");
+  check("broken registry: only default listed", r.status === 200 && JSON.parse(r.body).namespaces.length === 1, r.body);
+  r = await json("GET", "/api/ns/alpha/board");
+  check("broken registry: lookups explain why", r.status === 404 && r.body.includes("can't be read"), r.body);
+  const brokenText = fs.readFileSync(registryFile, "utf8");
+  r = await json("POST", "/api/namespaces", { name: "while-broken" });
+  check("broken registry: not overwritten by a create", r.status >= 500 && fs.readFileSync(registryFile, "utf8") === brokenText, r.status);
+  fs.writeFileSync(registryFile, goodRegistry);
+
   const registry = JSON.parse(fs.readFileSync(path.join(work, "namespaces.json"), "utf8")).namespaces;
   check(
     "registry stores data-folder paths relatively and others absolutely",
@@ -171,6 +260,10 @@ try {
   check("removed namespace answers 404", r.status === 404, r.status);
   r = await json("DELETE", "/api/namespaces/default");
   check("default namespace can't be removed", r.status === 400, r.status);
+
+  fs.rmSync(data);
+  r = await request("GET", "/api/board");
+  check("missing default board is recreated", r.status === 200 && JSON.parse(r.body).version === 1 && fs.existsSync(data), r.status);
 
   // Live-reload events, including when the version goes down (file replaced).
   // (The default board changed above; the tests below write it from scratch.)
