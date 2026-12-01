@@ -1,5 +1,3 @@
-import { COLORS } from "./Colors";
-
 // crypto.randomUUID only exists in secure contexts (https or localhost), so the
 // app would break when opened over plain http on a LAN address. Fall back to
 // building a v4 UUID from crypto.getRandomValues, which works everywhere.

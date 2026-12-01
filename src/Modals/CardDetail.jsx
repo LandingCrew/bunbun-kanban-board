@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import { useState } from "react";
 import {
   ArrowCounterClockwise,
   CheckFat,
@@ -10,7 +10,7 @@ import ReactDom from "react-dom";
 import { useGlobalContext } from "../GlobalContext";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { replaceCharacter } from "../GlobalContext";
+import { replaceCharacter } from "../boardData";
 import Gallery from "../Components/Gallery";
 
 export default function CardDetail({ isOpen, close, card }) {
@@ -18,39 +18,23 @@ export default function CardDetail({ isOpen, close, card }) {
     if (card.message === "") return true;
     else return false;
   });
+  // Only used while editing; the read-only view renders card.message directly.
+  // Card mounts this component when it opens, so this starts from the current card.
   const [messageInput, setMessageInput] = useState(card.message);
-  const [titleInput, setTitleInput] = useState(card.title);
+  const { editCardMessage } = useGlobalContext();
 
-  // Start from the card as it is now each time the modal opens. The card may have
-  // changed (via MCP or another tab) since this component first mounted.
-  useEffect(() => {
-    if (!isOpen) return;
-    setIsEditable(card.message === "");
+  const startEditing = () => {
     setMessageInput(card.message);
-    setTitleInput(card.title);
-  }, [isOpen]);
-
-  // Follow changes that arrive from the server, unless the user is mid-edit.
-  useEffect(() => {
-    if (!isEditable) setMessageInput(card.message);
-  }, [card.message]);
-  useEffect(() => {
-    if (!isEditable) setTitleInput(card.title);
-  }, [card.title]);
-  const { editCardMessage, editCardTitle } = useGlobalContext();
+    setIsEditable(true);
+  };
 
   const saveMessage = (msg) => {
     editCardMessage(card, msg);
     setIsEditable(false);
   };
 
-  const saveTitle = (title) => {
-    editCardTitle(card, title);
-    setIsEditable(false);
-  };
-
   function toggleInputCheckbox(content, isTicked) {
-    let prevMessage = messageInput;
+    let prevMessage = card.message;
     const index = prevMessage.indexOf(content);
 
     if (index !== -1) {
@@ -62,7 +46,6 @@ export default function CardDetail({ isOpen, close, card }) {
     }
 
     saveMessage(prevMessage);
-    setMessageInput(prevMessage);
   }
 
   if (!isOpen) return null;
@@ -83,7 +66,7 @@ export default function CardDetail({ isOpen, close, card }) {
               <div className="w-full flex flex-row justify-end">
                 <button
                   className="mr-2 text-white hover:text-violet-400"
-                  onClick={() => setIsEditable(true)}
+                  onClick={startEditing}
                 >
                   <NotePencil size={30} />
                 </button>
@@ -103,7 +86,6 @@ export default function CardDetail({ isOpen, close, card }) {
 
               <div className="CardDetail h-full w-full p-3 text-white selection:bg-violet-200 selection:text-violet-900 overflow-y-scroll">
               <ReactMarkdown
-                children={card.message}
                 remarkPlugins={[remarkGfm]}
                 components={{
                   input: ({ node, ...props }) => {
@@ -122,7 +104,9 @@ export default function CardDetail({ isOpen, close, card }) {
                     );
                   },
                 }}
-              />
+              >
+                {card.message}
+              </ReactMarkdown>
               </div>
               <Gallery card={card} />
             </>
@@ -142,7 +126,6 @@ export default function CardDetail({ isOpen, close, card }) {
                   onClick={() => {
                     setIsEditable(false);
                     setMessageInput(card.message);
-                    setTitleInput(card.title);
                   }}
                   className="text-white hover:text-rose-400"
                 >

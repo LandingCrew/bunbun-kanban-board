@@ -1,5 +1,4 @@
 import { DownloadSimple, GithubLogo, Export } from "@phosphor-icons/react";
-import React from "react";
 import ReactDom from "react-dom";
 import { useGlobalContext } from "../GlobalContext";
 import { downloadText } from "../boardData";

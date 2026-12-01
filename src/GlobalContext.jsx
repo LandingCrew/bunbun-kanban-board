@@ -42,14 +42,6 @@ const storage = {
   },
 };
 
-export function replaceCharacter(string, index, replacement) {
-  return (
-    string.slice(0, index) +
-    replacement +
-    string.slice(index + replacement.length)
-  );
-}
-
 // A board nobody has touched yet: the server's default columns, with no cards.
 const isFreshBoard = (board) =>
   board.version <= 1 && board.containers.every((c) => c.cards.length === 0);
@@ -233,7 +225,10 @@ export const GlobalContextProvider = ({ children }) => {
   }
 
   // Initial load, then live updates pushed by the server.
+  // The functions used here only read refs and call state setters, so the copies
+  // from the first render stay correct; this effect must run once per mount.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- fetching data on mount
     refetch();
     const events = new EventSource("/api/events");
     events.onmessage = (e) => {
@@ -261,6 +256,7 @@ export const GlobalContextProvider = ({ children }) => {
       document.removeEventListener("visibilitychange", flush);
       window.removeEventListener("pagehide", flush);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
   }, []);
 
   // Keep a local copy of unsaved edits, and save them, debounced.
@@ -272,6 +268,7 @@ export const GlobalContextProvider = ({ children }) => {
       );
       scheduleSave();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scheduleSave only uses refs
   }, [containers]);
 
   function loadData(rawData) {

@@ -62,11 +62,11 @@ function readImage(callback) {
           .then(function (result) {
             loadFile(result, callback);
           })
-          .catch(function (error) {
+          .catch(function () {
             callback(null, "Reading clipboard error.");
           });
       })
-      .catch(function (error) {
+      .catch(function () {
         callback(null, "Reading clipboard error.");
       });
   } else {

@@ -1,5 +1,13 @@
 // Helpers for board data that don't depend on React.
 
+export function replaceCharacter(string, index, replacement) {
+  return (
+    string.slice(0, index) +
+    replacement +
+    string.slice(index + replacement.length)
+  );
+}
+
 export function downloadText(fileName, text) {
   const element = document.createElement("a");
   element.setAttribute(

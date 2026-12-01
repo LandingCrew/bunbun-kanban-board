@@ -1,12 +1,11 @@
 import Card from "./Card";
 import {
-  DotsSixVertical,
   DotsThreeVertical,
   PlusCircle,
 } from "@phosphor-icons/react";
 import { useGlobalContext } from "../GlobalContext";
 import Menu from "../Modals/Menu";
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { TYPES } from "../Classes/Types";
 
@@ -21,12 +20,13 @@ export default function Container({ container }) {
     useGlobalContext();
   const [coords, setCoords] = useState(null);
 
-  // Follow renames that arrive from the server while the title isn't being edited.
-  useEffect(() => {
-    if (!isEditable) setTitleInput(container.title);
-  }, [container.title]);
+  // The title input only shows while editing, so start it from the current title
+  // (which may have changed on the server since this column mounted).
+  const setEditing = (editing) => {
+    if (editing) setTitleInput(container.title);
+    setIsEditable(editing);
+  };
   const [parent] = useAutoAnimate();
-  const [cards, setCards] = useState(container.cards);
 
   const getCoords = () => {
     const buttonElement = document.getElementById(container.id);
@@ -120,7 +120,7 @@ export default function Container({ container }) {
           coords={coords}
           type={TYPES.CONTAINER}
           object={container}
-          setIsEditable={setIsEditable}
+          setIsEditable={setEditing}
         />
       </div>
 
